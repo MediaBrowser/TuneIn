@@ -12,15 +12,18 @@ use this guide to assess whether the proposed sequence is suitable for
 upstream review. The images and workflow below describe possible later work,
 not functionality delivered by this PR.
 
-## Proposed sequence
+## Overview of Upcoming PRs
 
-The work is described as six dependent stages. The sixth stage (review
-artifacts) is already included in PR #8 rather than planned as a separate PR;
-the current plan therefore has **five code-review layers**, not six separate
-PRs. The PR description's reference to six PRs reflects the original plan.
-Later layers are preparation checkpoints, not submitted PRs or final heads.
-Review each against its immediate base, and open the next only after the
-preceding PR is reviewed and merged; update its branch onto that merged base.
+PR #8 is the first PR in a proposed six-PR series. **PRs 2-6 are future
+proposals; none has been opened or submitted.** Each depends on review and
+merge of its predecessor before it can be opened, and should be reviewed
+against its immediate merged base.
+
+The table describes six stages, not six established PR scopes. Stage 6
+(review artifacts) is already included in PR #8. The prepared work currently
+has five code-review layers including this PR; how to divide the remaining
+work into five future PRs is not yet settled. Later layers are preparation
+checkpoints, not submitted PRs or final heads.
 
 | Stage | Scope and reviewer focus |
 | --- | --- |
