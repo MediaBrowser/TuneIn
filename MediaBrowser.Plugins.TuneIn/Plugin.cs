@@ -15,6 +15,7 @@ namespace MediaBrowser.Plugins.TuneIn
     /// </summary>
     public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages, IHasThumbImage
     {
+        private readonly object configurationGate = new object();
         
         public Plugin(IApplicationPaths applicationPaths, IXmlSerializer xmlSerializer)
             : base(applicationPaths, xmlSerializer)
@@ -37,6 +38,19 @@ namespace MediaBrowser.Plugins.TuneIn
                     EmbeddedResourcePath = GetType().Namespace + ".Configuration.configPage.js"
                 }
             };
+        }
+
+        public override void UpdateConfiguration(BasePluginConfiguration configuration)
+        {
+            var value = (PluginConfiguration)configuration;
+            ConfigurationSnapshot.Validate(value);
+            lock (configurationGate)
+            {
+                // The signing key is server-owned; clients cannot replace it when saving settings.
+                value.NavigationSecret = Configuration.NavigationSecret;
+                base.UpdateConfiguration(value);
+                TuneInPlayback.CancelChangedScopes();
+            }
         }
 
         private Guid _id = new Guid("10b82431-f939-4507-a8e2-9509dd3fd6ae");

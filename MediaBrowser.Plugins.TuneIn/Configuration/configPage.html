@@ -2,22 +2,48 @@
     <div class="scrollSlider flex-grow flex-direction-column padded-left padded-left-page padded-right padded-top-page padded-bottom-page settingsContainer">
 
         <form class="auto-center fieldsets">
-
-            <fieldset>
-                <div class="fieldset-fields">
-                    <div class="inputContainer fieldset-field">
-                        <input type="text" is="emby-input" class="txtUsername" label="Your Tune In username:" />
-                    </div>
-                    <div class="inputContainer fieldset-field">
-                        <input type="text" is="emby-input" class="txtLatLon" label="Your LatLon:" />
-                        <div class="fieldDescription">
-                            Your LatLon can be found at <a is="emby-linkbutton" class="button-link" target="_blank" href="https://www.latlong.net">https://www.latlong.net</a>.
-                        </div>
+            <p class="status" role="status" aria-live="polite"></p>
+            <fieldset class="configurationFields" disabled>
+            <legend>Configured browsing</legend>
+            <p>Enable browsing and choose categories before opening TuneIn. Existing username and coordinates are retained, but do not enable browsing automatically.</p>
+            <label class="emby-checkbox-label">
+                <input type="checkbox" is="emby-checkbox" class="configurationCompleted" />
+                <span>Enable configured browsing after saving</span>
+            </label>
+            <h2>Categories</h2>
+            <div class="categories"></div>
+            <h2>Favorites and Local Radio</h2>
+            <div class="fieldset-fields">
+                <div class="inputContainer fieldset-field">
+                    <input type="text" is="emby-input" class="txtUsername" label="Your Tune In username:" maxlength="128" />
+                </div>
+                <div class="selectContainer fieldset-field">
+                    <select is="emby-select" class="localSource" label="Local Radio source:">
+                        <option value="">Choose a source</option>
+                        <option value="regions">Saved cities and regions</option>
+                        <option value="coordinates">Coordinates</option>
+                    </select>
+                    <div class="fieldDescription">When Local Radio is enabled, choose one source. Switching sources keeps your saved regions and coordinate text.</div>
+                </div>
+                <div class="inputContainer fieldset-field">
+                    <input type="text" is="emby-input" class="txtLatLon" label="Your LatLon:" />
+                    <div class="fieldDescription">
+                        Your LatLon can be found at <a is="emby-linkbutton" class="button-link" target="_blank" href="https://www.latlong.net">https://www.latlong.net</a>.
                     </div>
                 </div>
+            </div>
+            <h2>Saved selections</h2>
+            <p>Choose All or Selected for Music, By Language, and By Location. Selected requires an enabled saved choice. Local Radio uses its chosen source.</p>
+            <div class="selectors"></div>
+            <h2>Playback</h2>
+            <label class="emby-checkbox-label">
+                <input type="checkbox" is="emby-checkbox" class="allowDirectHlsPlayback" />
+                <span>Allow direct HLS playback</span>
+            </label>
+            <p>HLS-only stations require this option. Direct HLS lets Emby fetch streams without the relay's address and redirect checks; enable it only for trusted networks.</p>
+            <p>After saving, run Emby's Refresh Internet Channels task to replace stale TuneIn items. Saved TuneIn settings do not start a refresh.</p>
             </fieldset>
-
-            <button is="emby-button" type="submit" class="raised button-submit block fieldsets-item"><span>Save</span></button>
+            <button is="emby-button" type="submit" class="raised button-submit block fieldsets-item" disabled><span>Save</span></button>
         </form>
     </div>
 </div>
