@@ -82,7 +82,20 @@ The candidate is prepared in fork branch
 PR #9's current head is an ancestor. The separate
 [upstream PR #5](https://github.com/MediaBrowser/TuneIn/pull/5) is closed.
 The fork's [RC5.13 prerelease](https://github.com/oconnoradv/EmbyTuneIn/releases/tag/v1.2.10-music-refresh-resilience-rc.5.13)
-is not an upstream release.
+is not an upstream release. Its replacement build `1.2.10.19` uses Layer E
+source and tag
+[`1bbf836`](https://github.com/oconnoradv/EmbyTuneIn/commit/1bbf8366951bd17fa549b41c78b9f28962ec4942);
+the corresponding scoped-refresh candidate is
+[`1e90e85`](https://github.com/oconnoradv/EmbyTuneIn/commit/1e90e85d8fc4ff86638258d80befa9831e4702a8).
+This build supersedes earlier RC5.13 downloads; verify the current checksums
+before installation. DLL SHA-256:
+`00007bb8fcc2124bd733d27bb09339def0d99e2f3351495633a5c4e4e0f3a40d`;
+ZIP SHA-256:
+`5b824f03433dccb05501efec8d3cdd157a189f2cef3f627923afff6c85dc6ed7`.
+
+The replacement uses state-colored borders rather than shading:
+configured-limit-only Limited is green, genuine Partial orange, Error red,
+and Refreshing has a dashed border. State labels remain visible.
 
 The candidate mitigates intermittent catalog failures, but the provider's
 HTTP 403 cause remains unknown; this is not a confirmed fix.
@@ -133,9 +146,9 @@ for follow-ups; not all are planned for the current upstream layers.
 
 The user reports the following manual testing of RC5.11 and has also tested
 the diagnostics selector and stale-tab fix in build `1.2.10.14`. The matrix
-below is not established for that build. The RC5.13 build `1.2.10.18` has not
-been reported as live-host tested. These results do not establish complete
-scenario coverage.
+below is not established for that build. The RC5.13 replacement build
+`1.2.10.19` has not been reported as live-host or assistive-technology tested.
+These results do not establish complete scenario coverage.
 
 **Tested — browsing and playback**
 
@@ -168,7 +181,12 @@ screen-reader, touch and theme checks and the environments used.
 
 ### Preparation checkpoints
 
-- **RC5.13 fork candidate:** on commit
+- **RC5.13 replacement build `1.2.10.19`:** the release reports 859 .NET
+  tests passed and three skipped on Windows, and 240 dashboard tests passed.
+  Synthetic Edge checks covered expanded/collapsed borders and forced colors.
+  No live Emby or assistive-technology testing was reported for this build;
+  earlier Linux results do not establish Linux validation for this replacement.
+- **Earlier RC5.13 fork checkpoint:** on commit
   [`8821ea9`](https://github.com/oconnoradv/EmbyTuneIn/commit/8821ea97bc18c75bda587cb0fd0ca977eadbe1a4),
   the full .NET suite reported 855 passed and 7 skipped on each of Windows and
   WSL Linux; the Node dashboard suite reported 238 passed. Platform-specific
