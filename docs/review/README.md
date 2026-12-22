@@ -140,12 +140,13 @@ when the destination is missing or changed.
 
 See the fork's [open issues](https://github.com/oconnoradv/EmbyTuneIn/issues)
 for follow-ups and the [recommended priority order](https://github.com/oconnoradv/EmbyTuneIn#open-issues-and-future-enhancements)
-in the fork README (updated 2026-12-22). The same ordered backlog is maintained
-in the Layer E and scoped-refresh READMEs. It is a triage recommendation, not a
+in the fork README (updated 2026-12-22). Preparation branches may retain
+earlier backlog snapshots. It is a triage recommendation, not a
 delivery commitment or dependency order; not all items belong in the current
 upstream layers. Demonstrated data-integrity failures or core playback/refresh
 blockers take precedence. Existing safety gates remain in force.
 
+<a id="music-catalog-follow-ups-not-implemented"></a>
 ### Music catalog follow-ups (historical RC5.13 assessment)
 
 The RC5.13 build `1.2.10.19` assessment identified two separate catalog issues.
