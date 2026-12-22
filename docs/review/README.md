@@ -138,7 +138,59 @@ when the destination is missing or changed.
 ## Issues and future work
 
 See the fork's [open issues](https://github.com/oconnoradv/EmbyTuneIn/issues)
-for follow-ups; not all are planned for the current upstream layers.
+for follow-ups and the [recommended priority order](https://github.com/oconnoradv/EmbyTuneIn#open-issues-and-future-enhancements)
+in the fork README (updated 2026-12-22). The same ordered backlog is maintained
+in the Layer E and scoped-refresh READMEs. It is a triage recommendation, not a
+delivery commitment or dependency order; not all items belong in the current
+upstream layers. Demonstrated data-integrity failures or core playback/refresh
+blockers take precedence. Existing safety gates remain in force.
+
+### Music catalog follow-ups (not implemented)
+
+The RC5.13 build `1.2.10.19` assessment identified two separate catalog issues.
+Neither fix nor the proposed configuration setting is present in that build.
+The supplied patches are review inputs, not accepted implementations.
+
+| Priority | Tracking | Evidence and intended scope |
+| --- | --- | --- |
+| High; second after playback handoff investigation | [Music topic pagination (#13)](https://github.com/oconnoradv/EmbyTuneIn/issues/13), reopened | Offline reproduction and public OPML checks confirm rejected positive-offset `p:topic` continuations. Fix independently, without a setting, using verified genre/category relationships. |
+| Medium-high; third in the recommended backlog | [Optional music subgenre folders (#31)](https://github.com/oconnoradv/EmbyTuneIn/issues/31), new | Related genre links are available from the provider but skipped by ordinary browsing, so nested folders can be absent while refresh reports Complete. Add bounded Music subgenre expansion with a setting proposed to default On. |
+
+Verified provider continuation pairs on 2026-12-22 were `g403 -> c100002503`
+(Trance), `g2757 -> c100002501` (House), `g2758 -> c100002502` (Techno) and
+`g2804 -> c100000947`, at offset 26 with `filter=p:topic` unchanged. The supplied
+pagination fallback also accepted a wrong cross-genre pair
+(`g403 -> c100002501`) and an unrecognized destination in additional rejection
+cases. Tighten that behavior rather than accepting arbitrary unlisted category
+IDs or suppressing incomplete-discovery protection. The former closure of #13
+covered bounded podcast cases, not these newly reproduced Music failures.
+
+TuneIn's live Dance & Electronic response (`c57941`) placed House, Techno,
+Trance and other genre links under `related`. This confirms the provider shape,
+not the reporter's full catalog counts or live Emby import behavior. The issue
+is missing nested subgenre folders, not missing all top-level genres; increasing
+refresh depth cannot restore links that browsing never emits.
+
+The proposed subgenre setting applies initially to Music All and selected
+parent genres, not music under By Language. Missing settings default On,
+including upgrades, while explicit Off values remain Off. Off suppresses only
+additional related-genre expansion: explicitly selected genres, ordinary
+content folders, stations and normal pagination remain available. Bound
+expansion and prevent back-link recursion and duplicates; do not promise a
+complete taxonomy or unlimited hierarchy.
+
+Saving a changed subgenre setting must invalidate the affected Music catalog
+for safe rediscovery. Define migration of existing flat saved snapshots and
+normal import/reconciliation behavior when disabling it, without silently
+launching destructive cleanup. Document the potential increase in folders,
+refresh work and station/depth-limit usage, and preserve partial-import,
+retained-catalog and recovery safeguards.
+
+If implemented, prepare separate focused commits in Layer E and synchronize
+scoped-refresh. They may ship together once ready, but pagination must not wait
+for the subgenre switch. Validate catalog migration and imports on a disposable
+Emby instance before release. This is planned follow-up work, not a change to
+submitted Layers A/B or a claim that either fix has shipped.
 
 ## Validation and limits
 
