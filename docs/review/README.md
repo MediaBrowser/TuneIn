@@ -153,8 +153,8 @@ The supplied patches are review inputs, not accepted implementations.
 
 | Priority | Tracking | Evidence and intended scope |
 | --- | --- | --- |
-| High; second after playback handoff investigation | [Music topic pagination (#13)](https://github.com/oconnoradv/EmbyTuneIn/issues/13), reopened | Offline reproduction and public OPML checks confirm rejected positive-offset `p:topic` continuations. Fix independently, without a setting, using verified genre/category relationships. |
-| Medium-high; third in the recommended backlog | [Optional music subgenre folders (#31)](https://github.com/oconnoradv/EmbyTuneIn/issues/31), new | Related genre links are available from the provider but skipped by ordinary browsing, so nested folders can be absent while refresh reports Complete. Add bounded Music subgenre expansion with a setting proposed to default On. |
+| High; first in the recommended backlog | [Music topic pagination (#13)](https://github.com/oconnoradv/EmbyTuneIn/issues/13), reopened | Offline reproduction and public OPML checks confirm rejected positive-offset `p:topic` continuations. Fix independently, without a setting, using verified genre/category relationships. |
+| Medium-high; second in the recommended backlog | [Optional music subgenre folders (#31)](https://github.com/oconnoradv/EmbyTuneIn/issues/31), new | Related genre links are available from the provider but skipped by ordinary browsing, so nested folders can be absent while refresh reports Complete. Add bounded Music subgenre expansion with a setting proposed to default On. |
 
 Verified provider continuation pairs on 2026-12-22 were `g403 -> c100002503`
 (Trance), `g2757 -> c100002501` (House), `g2758 -> c100002502` (Techno) and
