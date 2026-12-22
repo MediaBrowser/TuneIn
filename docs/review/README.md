@@ -81,6 +81,7 @@ The candidate is prepared in fork branch
 [`oconnoradv-tunein-post-pr9-refresh`](https://github.com/oconnoradv/EmbyTuneIn/tree/oconnoradv-tunein-post-pr9-refresh);
 PR #9's current head is an ancestor. The separate
 [upstream PR #5](https://github.com/MediaBrowser/TuneIn/pull/5) is closed.
+The current fork prerelease is [RC5.14, build 1.2.10.20](https://github.com/oconnoradv/EmbyTuneIn/releases/tag/v1.2.10-music-refresh-resilience-rc.5.14), built from Layer E source [`f4122cd`](https://github.com/oconnoradv/EmbyTuneIn/commit/f4122cd24b064320be3330b3272c9fa0c046755b). It adds verified Music pagination mappings, optional bounded subgenre folders, library naming and Control Panel changes. The user reported manual testing of the local candidate; complete scenario and supported-version coverage has not been established. The final release binary was rebuilt with a distinct version and has not itself been reported as live-host tested. Layer B's open PR is unchanged.
 The fork's [RC5.13 prerelease](https://github.com/oconnoradv/EmbyTuneIn/releases/tag/v1.2.10-music-refresh-resilience-rc.5.13)
 is not an upstream release. Its replacement build `1.2.10.19` uses Layer E
 source and tag
@@ -145,7 +146,7 @@ delivery commitment or dependency order; not all items belong in the current
 upstream layers. Demonstrated data-integrity failures or core playback/refresh
 blockers take precedence. Existing safety gates remain in force.
 
-### Music catalog follow-ups (not implemented)
+### Music catalog follow-ups (historical RC5.13 assessment)
 
 The RC5.13 build `1.2.10.19` assessment identified two separate catalog issues.
 Neither fix nor the proposed configuration setting is present in that build.
@@ -189,7 +190,7 @@ retained-catalog and recovery safeguards.
 If implemented, prepare separate focused commits in Layer E and synchronize
 scoped-refresh. They may ship together once ready, but pagination must not wait
 for the subgenre switch. Validate catalog migration and imports on a disposable
-Emby instance before release. This is planned follow-up work, not a change to
+Emby instance before release. This was planned follow-up work at the RC5.13 checkpoint, not a change to
 submitted Layers A/B or a claim that either fix has shipped.
 
 ## Validation and limits
