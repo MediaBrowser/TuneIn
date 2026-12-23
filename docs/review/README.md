@@ -78,22 +78,28 @@ The candidate is prepared in fork branch
 PR #9's current head is an ancestor. The separate
 [upstream PR #5](https://github.com/MediaBrowser/TuneIn/pull/5) is closed.
 The current fork prerelease is
-[RC5.14 replacement build 1.2.10.21](https://github.com/oconnoradv/EmbyTuneIn/releases/tag/v1.2.10-music-refresh-resilience-rc.5.14).
-The release tag and Layer E branch point to
+[RC5.15 build 1.2.10.22](https://github.com/oconnoradv/EmbyTuneIn/releases/tag/v1.2.10-music-refresh-resilience-rc.5.15),
+tagged from
+[`5eb1390`](https://github.com/oconnoradv/EmbyTuneIn/commit/5eb1390ec86fc1f0d38aca98714246da716c4d89).
+Its source and later README update are on
+[`oconnoradv-upstream-pr-plan`](https://github.com/oconnoradv/EmbyTuneIn/tree/oconnoradv-upstream-pr-plan).
+The separate Layer E preparation branch still points to
 [`03f3a8a`](https://github.com/oconnoradv/EmbyTuneIn/commit/03f3a8ad965c30f947a045bd89078008fb9407dc);
 the scoped-refresh branch points to
 [`0e7f0ce`](https://github.com/oconnoradv/EmbyTuneIn/commit/0e7f0ce2bebf589dc468e23a072321f4360a2166).
-Earlier RC5.14 downloads were build `1.2.10.20` and differ in content and
-checksums; redownload and verify before installing. The replacement DLL
-SHA-256 is `ca73db5f18151143af7754b08009eb2107432c7fb563b8a8568a0a0160f8bace`
+Neither preparation branch has been synchronized to RC5.15. The RC5.15 DLL
+SHA-256 is `3e6ccaa01800f0a284147dfe58faccd6738fb6dec861c3caab4a476588451d11`
 and the ZIP SHA-256 is
-`024cecd2021af157be9875a9f51d027cfd15e42ec9ffd2ad6c48ae3b97fe0e44`.
-The replacement left-aligns the Control Panel with Emby's page padding while
-retaining a readable maximum width; the checklist moves above it on narrower
-layouts. RC5.14 also adds verified Music pagination mappings, optional bounded
-subgenre folders and library naming. Manual testing was reported for an earlier
-local candidate, not this replacement DLL; complete scenario and
-supported-version coverage is unverified. Layer B's open PR is unchanged.
+`accb112533a73ddd5873a051efe90e02753e3fe94553bf94b98faddb4a535f6e`.
+Verify release checksums before installing.
+
+RC5.15 adds a browser-local logo-animation setting, category last-refresh
+dates and a limited Music subgenre checkpoint fix. It also adds repository
+release-check automation. The maintainer reported manual testing of the local
+1.2.10.22 candidate; the published DLL was rebuilt from the committed source.
+The host, platform and scenario matrix was not recorded, so complete
+compatibility and accessibility coverage remain unverified. Layer B's open PR
+is unchanged.
 
 The fork's [RC5.13 prerelease](https://github.com/oconnoradv/EmbyTuneIn/releases/tag/v1.2.10-music-refresh-resilience-rc.5.13)
 is not an upstream release. Its replacement build `1.2.10.19` uses Layer E
@@ -197,8 +203,8 @@ retained-catalog and recovery safeguards.
 At this checkpoint, the proposed work called for separate focused Layer E
 commits, scoped-refresh synchronization and disposable-Emby migration/import
 validation; pagination should not wait for the subgenre switch. This
-historical assessment is not a change to submitted Layers A/B. The RC5.14
-candidate described above includes later work on both items.
+historical assessment is not a change to submitted Layers A/B. RC5.14 and
+RC5.15 include later work on both items.
 
 ## Validation and limits
 
@@ -234,13 +240,19 @@ relevant build on a backed-up server: settings and selectors, full and
 single-category refreshes, schedules, interrupted imports, cleanup and stop,
 and playback (including introductions and changing settings during playback).
 
-Accessibility review is not a WCAG 2.2 AA conformance claim. The periodic banner
-honors reduced-motion preferences but has no separate pause control; an accessible
-pause or hide option remains recommended. Record any remaining keyboard,
-screen-reader, touch and theme checks and the environments used.
+Accessibility review is not a WCAG 2.2 AA conformance claim. RC5.15 honors
+reduced-motion preferences and provides a browser-local animation toggle in
+Advanced Settings. Record any remaining keyboard, screen-reader, touch and
+theme checks and the environments used.
 
 ### Preparation checkpoints
 
+- **RC5.15 build `1.2.10.22`:** 884 .NET tests passed and seven were skipped;
+  261 dashboard tests passed in the prior Node 24 run. Release-helper tests,
+  the .NET support check and NuGet dependency audit passed. The
+  [release checks workflow](https://github.com/oconnoradv/EmbyTuneIn/actions/runs/51402024016)
+  passed on the release commit. Manual testing was reported for the local
+  candidate, but the full live-host and accessibility matrix is not established.
 - **RC5.14 replacement build `1.2.10.21`:** the release reports 260 dashboard
   tests and 140 targeted `ConfiguredBrowsingTests` passed. A synthetic Edge
   preview checked visible and hidden checklists at desktop and narrower
