@@ -81,7 +81,25 @@ The candidate is prepared in fork branch
 [`oconnoradv-tunein-post-pr9-refresh`](https://github.com/oconnoradv/EmbyTuneIn/tree/oconnoradv-tunein-post-pr9-refresh);
 PR #9's current head is an ancestor. The separate
 [upstream PR #5](https://github.com/MediaBrowser/TuneIn/pull/5) is closed.
-The current fork prerelease is [RC5.14, build 1.2.10.20](https://github.com/oconnoradv/EmbyTuneIn/releases/tag/v1.2.10-music-refresh-resilience-rc.5.14), built from Layer E source [`f4122cd`](https://github.com/oconnoradv/EmbyTuneIn/commit/f4122cd24b064320be3330b3272c9fa0c046755b). It adds verified Music pagination mappings, optional bounded subgenre folders, library naming and Control Panel changes. The user reported manual testing of the local candidate; complete scenario and supported-version coverage has not been established. The final release binary was rebuilt with a distinct version and has not itself been reported as live-host tested. Layer B's open PR is unchanged.
+The current fork prerelease is
+[RC5.14 replacement build 1.2.10.21](https://github.com/oconnoradv/EmbyTuneIn/releases/tag/v1.2.10-music-refresh-resilience-rc.5.14).
+The release tag and Layer E branch point to
+[`03f3a8a`](https://github.com/oconnoradv/EmbyTuneIn/commit/03f3a8ad965c30f947a045bd89078008fb9407dc);
+the scoped-refresh branch points to
+[`0e7f0ce`](https://github.com/oconnoradv/EmbyTuneIn/commit/0e7f0ce2bebf589dc468e23a072321f4360a2166).
+Earlier RC5.14 downloads were build `1.2.10.20` and differ in content and
+checksums; redownload and verify before installing. The replacement DLL
+SHA-256 is `ca73db5f18151143af7754b08009eb2107432c7fb563b8a8568a0a0160f8bace`
+and the ZIP SHA-256 is
+`024cecd2021af157be9875a9f51d027cfd15e42ec9ffd2ad6c48ae3b97fe0e44`.
+The replacement left-aligns the Control Panel with Emby's page padding while
+retaining a readable maximum width; the checklist moves above it on narrower
+layouts. RC5.14 also adds verified Music pagination mappings, optional bounded
+subgenre folders and library naming. The user reported manual testing of an
+earlier local candidate, not this replacement DLL. Complete scenario and
+supported-version coverage has not been established. Layer B's open PR is
+unchanged.
+
 The fork's [RC5.13 prerelease](https://github.com/oconnoradv/EmbyTuneIn/releases/tag/v1.2.10-music-refresh-resilience-rc.5.13)
 is not an upstream release. Its replacement build `1.2.10.19` uses Layer E
 source and tag
@@ -235,6 +253,12 @@ screen-reader, touch and theme checks and the environments used.
 
 ### Preparation checkpoints
 
+- **RC5.14 replacement build `1.2.10.21`:** the release reports 260 dashboard
+  tests and 140 targeted `ConfiguredBrowsingTests` passed. A synthetic Edge
+  preview checked visible and hidden checklists at desktop and narrower
+  widths, not the full Emby environment. The replacement DLL has not been
+  tested on a live Emby server; the broader backend run reported for the
+  earlier RC5.14 source did not finish.
 - **RC5.13 replacement build `1.2.10.19`:** the release reports 859 .NET
   tests passed and three skipped on Windows, and 240 dashboard tests passed.
   Synthetic Edge checks covered expanded/collapsed borders and forced colors.
