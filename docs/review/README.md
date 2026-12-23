@@ -1,7 +1,7 @@
 # TuneIn upstream review roadmap
 
-This reviewer overview and its illustrative images live on a separate fork
-branch, outside upstream PR diffs. Update it as the PRs and their status change.
+This overview and its illustrative images live on a separate fork branch,
+outside upstream PR diffs. Update it when a PR is submitted or its status changes.
 
 ## Submitted upstream PRs and layer mapping
 
@@ -21,12 +21,10 @@ Current head: `b0f08468cfafcbab0ecc51ee1c644566563c1223`, based on upstream
 
 Layer B makes browsing configurable and improves playback:
 
-- Choose which sections appear: Music, Talk, Sports, Podcasts, Favorites,
-  Local Radio, and browsing by language or location. Local Radio requires a
-  source. This layer does not improve API discovery; that is planned for Layer E.
-- Browse all Music, Language or Location entries, or narrow them using saved
-  genres, languages and locations. Layer E will also use these choices to
-  scope discovery.
+- Choose Music, Talk, Sports, Podcasts, Favorites, Local Radio, language and
+  location sections; Local Radio requires a source. Browse all Music, Language
+  or Location entries or narrow them with saved selections. API discovery and
+  discovery scoping from these selections are planned for Layer E.
 - Play recognized TuneIn pre-roll introductions before the live stream using
   Emby's FFmpeg, addressing the known silent-after-introduction case. This does
   not claim to fix every mid-stream advertisement or silence issue.
@@ -37,9 +35,8 @@ Layer B makes browsing configurable and improves playback:
   legacy path bypasses the relay's network checks and is intended only for
   trusted networks.
 - After setup or scope changes, manually run Emby's **Refresh Internet
-  Channels** task to replace stale channel IDs. Layer B does not automatically
-  start or prompt for a refresh; explicit refresh controls and prompts are
-  planned for Layer E.
+  Channels** task to replace stale channel IDs. Layer B neither starts nor
+  prompts for a refresh; controls and prompts are planned for Layer E.
 
 Requires Emby Server 4.9.1.90+ stable or 4.9.2.7+ beta.
 
@@ -50,17 +47,16 @@ transitional; scoped refresh, recovery, artwork and the final control panel
 are deferred.
 
 The PR reports a successful solution build, 173 passing .NET tests including
-real FFmpeg decoder tests, and 11 passing Node settings tests. It reports no
-live Emby installation or real provider integration test and includes no
-before/after screenshots. German localization is outside PR #9; its
+real FFmpeg decoder tests, and 11 passing Node settings tests. No live Emby or
+real provider integration test or before/after screenshots are reported.
+German localization is outside PR #9; its
 [reference material](https://github.com/oconnoradv/EmbyTuneIn/blob/tunein-german-localization-reference/docs/localization/README.md)
 is retained separately.
 
 ## Proposed remaining layers
 
-Open each layer only after its predecessor is reviewed and merged, and review
-it against its immediate merged base. This overview and its images are not an
-additional layer or PR.
+Open each layer only after its predecessor is reviewed and merged; review it
+against that immediate merged base. This overview is not an additional PR.
 
 | Planned layer | Scope and reviewer focus |
 | --- | --- |
@@ -68,12 +64,12 @@ additional layer or PR.
 | Layer D — library artwork | Bundle the library image for plugin and channel images; check the channel data-version bump that invalidates cached data. |
 | Layer E — refresh, artwork, diagnostics and dashboard | Review scoped discovery/import and verification; refresh state, scheduling and recovery; admin settings, backup and destructive cleanup; artwork installation; and diagnostics and dashboard behavior. These are review passes within one large change, not independent PRs. |
 
-The current fork-only preparation refs for Layers C and D are
+The fork-only preparation refs for Layers C and D are
 `oconnoradv-tunein-post-pr9-parser` at
 [`9190830`](https://github.com/oconnoradv/EmbyTuneIn/commit/9190830f527c31cf2d1f70467ee74f2a5ba1ba23)
 and `oconnoradv-tunein-post-pr9-artwork` at
 [`1725275`](https://github.com/oconnoradv/EmbyTuneIn/commit/1725275556a8e7d4e1232707f99fdb5ca9a2a874),
-respectively. They are candidate commits, not submitted PRs.
+respectively; neither is a submitted PR.
 
 ### Layer E candidate: refresh resilience and diagnostics
 
@@ -95,10 +91,9 @@ and the ZIP SHA-256 is
 The replacement left-aligns the Control Panel with Emby's page padding while
 retaining a readable maximum width; the checklist moves above it on narrower
 layouts. RC5.14 also adds verified Music pagination mappings, optional bounded
-subgenre folders and library naming. The user reported manual testing of an
-earlier local candidate, not this replacement DLL. Complete scenario and
-supported-version coverage has not been established. Layer B's open PR is
-unchanged.
+subgenre folders and library naming. Manual testing was reported for an earlier
+local candidate, not this replacement DLL; complete scenario and
+supported-version coverage is unverified. Layer B's open PR is unchanged.
 
 The fork's [RC5.13 prerelease](https://github.com/oconnoradv/EmbyTuneIn/releases/tag/v1.2.10-music-refresh-resilience-rc.5.13)
 is not an upstream release. Its replacement build `1.2.10.19` uses Layer E
@@ -139,13 +134,11 @@ HTTP 403 cause remains unknown; this is not a confirmed fix.
   privacy checks and filesystem compatibility requirements are described in
   the candidate README.
 
-The order follows dependencies: parser removal depends on the browsing
-changes, and later artwork and refresh work builds on earlier channel changes.
-The remaining refresh, artwork, settings, maintenance and diagnostic code is
-coupled. Attempts to separate refresh and artwork resulted in missing shared
-types and coordination dependencies; the current remainder is still large.
-This does not prove a smaller split is impossible. If small independent PRs
-are required, further decomposition is needed before submission.
+The sequence follows dependencies: parser removal depends on browsing, and
+artwork and refresh build on earlier channel changes. Attempts to separate
+refresh and artwork exposed shared types and coordination dependencies. The
+coupled remainder is still large; a smaller split may be possible but requires
+more work.
 
 For the coupled layer, pay particular attention to scope and token
 verification, cancellation and restart recovery, persisted state before
@@ -157,12 +150,11 @@ when the destination is missing or changed.
 ## Issues and future work
 
 See the fork's [open issues](https://github.com/oconnoradv/EmbyTuneIn/issues)
-for follow-ups and the [recommended priority order](https://github.com/oconnoradv/EmbyTuneIn#open-issues-and-future-enhancements)
-in the fork README (updated 2026-12-22). Preparation branches may retain
-earlier backlog snapshots. It is a triage recommendation, not a
-delivery commitment or dependency order; not all items belong in the current
-upstream layers. Demonstrated data-integrity failures or core playback/refresh
-blockers take precedence. Existing safety gates remain in force.
+and [recommended priority order](https://github.com/oconnoradv/EmbyTuneIn#open-issues-and-future-enhancements)
+(updated 2026-12-22). Preparation branches may contain older backlog snapshots.
+The order is triage guidance, not a delivery commitment or dependency order;
+not every item belongs in the upstream layers. Demonstrated data-integrity or
+core playback/refresh blockers take precedence, without relaxing safety gates.
 
 <a id="music-catalog-follow-ups-not-implemented"></a>
 ### Music catalog follow-ups (historical RC5.13 assessment)
@@ -176,41 +168,37 @@ The supplied patches are review inputs, not accepted implementations.
 | High; first in the recommended backlog | [Music topic pagination (#13)](https://github.com/oconnoradv/EmbyTuneIn/issues/13), reopened | Offline reproduction and public OPML checks confirm rejected positive-offset `p:topic` continuations. Fix independently, without a setting, using verified genre/category relationships. |
 | Medium-high; second in the recommended backlog | [Optional music subgenre folders (#31)](https://github.com/oconnoradv/EmbyTuneIn/issues/31), new | Related genre links are available from the provider but skipped by ordinary browsing, so nested folders can be absent while refresh reports Complete. Add bounded Music subgenre expansion with a setting proposed to default On. |
 
-Verified provider continuation pairs on 2026-12-22 were `g403 -> c100002503`
-(Trance), `g2757 -> c100002501` (House), `g2758 -> c100002502` (Techno) and
-`g2804 -> c100000947`, at offset 26 with `filter=p:topic` unchanged. The supplied
-pagination fallback also accepted a wrong cross-genre pair
-(`g403 -> c100002501`) and an unrecognized destination in additional rejection
-cases. Tighten that behavior rather than accepting arbitrary unlisted category
-IDs or suppressing incomplete-discovery protection. The former closure of #13
-covered bounded podcast cases, not these newly reproduced Music failures.
+On 2026-12-22, verified `p:topic` continuations at offset 26 included
+`g403 -> c100002503` (Trance), `g2757 -> c100002501` (House),
+`g2758 -> c100002502` (Techno) and `g2804 -> c100000947`. The supplied
+fallback also accepted a wrong cross-genre pair (`g403 -> c100002501`) and an
+unrecognized destination. Avoid arbitrary unlisted category IDs and preserve
+incomplete-discovery protection. The former #13 closure covered bounded
+podcast cases, not these Music failures.
 
-TuneIn's live Dance & Electronic response (`c57941`) placed House, Techno,
-Trance and other genre links under `related`. This confirms the provider shape,
-not the reporter's full catalog counts or live Emby import behavior. The issue
-is missing nested subgenre folders, not missing all top-level genres; increasing
-refresh depth cannot restore links that browsing never emits.
+The live Dance & Electronic response (`c57941`) placed House, Techno, Trance
+and other genre links under `related`. This establishes provider shape, not
+full catalog counts or Emby import behavior. The issue was missing nested
+folders, not all top-level genres; refresh depth alone cannot restore links
+that browsing never emits.
 
-The proposed subgenre setting applies initially to Music All and selected
-parent genres, not music under By Language. Missing settings default On,
-including upgrades, while explicit Off values remain Off. Off suppresses only
-additional related-genre expansion: explicitly selected genres, ordinary
-content folders, stations and normal pagination remain available. Bound
-expansion and prevent back-link recursion and duplicates; do not promise a
-complete taxonomy or unlimited hierarchy.
+The proposed setting covered Music All and selected parent genres, not music
+under By Language. Missing settings, including upgrades, would default On;
+explicit Off remains Off. Off suppresses only additional related-genre
+expansion, not selected genres, ordinary folders, stations or pagination.
+Expansion needs bounds, recursion and duplicate prevention, without promising
+a complete or unlimited hierarchy.
 
-Saving a changed subgenre setting must invalidate the affected Music catalog
-for safe rediscovery. Define migration of existing flat saved snapshots and
-normal import/reconciliation behavior when disabling it, without silently
-launching destructive cleanup. Document the potential increase in folders,
-refresh work and station/depth-limit usage, and preserve partial-import,
+Changing the setting needs Music catalog invalidation, flat-snapshot migration
+and normal reconciliation without silent destructive cleanup. Document extra
+folders, work and station/depth-limit usage; preserve partial-import,
 retained-catalog and recovery safeguards.
 
-If implemented, prepare separate focused commits in Layer E and synchronize
-scoped-refresh. They may ship together once ready, but pagination must not wait
-for the subgenre switch. Validate catalog migration and imports on a disposable
-Emby instance before release. This was planned follow-up work at the RC5.13 checkpoint, not a change to
-submitted Layers A/B or a claim that either fix has shipped.
+At this checkpoint, the proposed work called for separate focused Layer E
+commits, scoped-refresh synchronization and disposable-Emby migration/import
+validation; pagination should not wait for the subgenre switch. This
+historical assessment is not a change to submitted Layers A/B. The RC5.14
+candidate described above includes later work on both items.
 
 ## Validation and limits
 
