@@ -14,6 +14,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Reflection;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Xml.Linq;
@@ -151,6 +152,7 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             var directory = new TuneInDirectory(() => config, (_, _) => throw new InvalidOperationException());
             var snapshot = directory.Snapshot();
             var library = new Mock<ILibraryManager>();
+            ConfigureLibraryIdentity(library);
             var channel = new TuneInChannel(directory, library: library.Object);
             var root = channel.GetCategoryRoot(snapshot, "talk");
             var stationId = directory.Register(snapshot, new NavigationEntry { Category = "talk", StationId = "s1", Name = "Uncached" });
@@ -190,6 +192,7 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             var directory = new TuneInDirectory(() => config, (_, __) => throw new InvalidOperationException());
             var snapshot = directory.Snapshot();
             var library = new Mock<ILibraryManager>();
+            ConfigureLibraryIdentity(library);
             var channel = new TuneInChannel(directory, library: library.Object);
             var root = channel.GetCategoryRoot(snapshot, "talk");
             library.Setup(api => api.GetItemList(It.IsAny<InternalItemsQuery>(), It.IsAny<CancellationToken>()))
@@ -239,6 +242,7 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             var directory = new TuneInDirectory(() => config, (_, __) =>
                 Task.FromResult(XDocument.Parse("<opml><body><outline type='audio' guide_id='s1' text='Radio'/></body></opml>")));
             var library = new Mock<ILibraryManager>();
+            ConfigureLibraryIdentity(library);
             BaseItem root = null;
             BaseItem station = null;
             var inventoryReads = 0;
@@ -372,6 +376,7 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             var directory = new TuneInDirectory(() => config, (_, _) => throw new InvalidOperationException());
             var snapshot = directory.Snapshot();
             var library = new Mock<ILibraryManager>();
+            ConfigureLibraryIdentity(library);
             var channel = new TuneInChannel(directory, library: library.Object);
             var root = channel.GetCategoryRoot(snapshot, category);
             var stationId = directory.Register(snapshot, new NavigationEntry
@@ -388,6 +393,13 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                     : new BaseItem[] { rootFolder });
             var retained = channel.ReadCategorySnapshot(snapshot, category, CancellationToken.None);
             Assert.Equal(stationId, Assert.Single(Assert.Single(retained.Folders).Items).Id);
+        }
+
+        private static void ConfigureLibraryIdentity(Mock<ILibraryManager> library)
+        {
+            var id = Guid.NewGuid();
+            library.Setup(api => api.GetNewItemId("Channel TuneIn", typeof(Channel))).Returns(id);
+            library.Setup(api => api.GetItemById(id)).Returns(new Channel { InternalId = 1, Name = "Renamed TuneIn" });
         }
 
         [Theory]
@@ -1228,6 +1240,166 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             Assert.DoesNotContain(refresh.Status().Categories, category => category.Category == "talk");
         }
 
+        [Fact]
+        public async Task MusicSubgenreChangesAndLegacySnapshotsRequireOnlyMusicRediscovery()
+        {
+            using var fixture = new ExperimentalImportFixture(includeMusic: true);
+            using (var initial = fixture.Create(allowScoped: true))
+            {
+                initial.Start();
+                await WaitUntilIdle(initial);
+                Assert.True(fixture.Category("music").MusicSubgenres);
+            }
+            var checkpoint = fixture.Store.Read();
+            checkpoint.Categories.Single(category => category.Category == "music").MusicSubgenres = null;
+            fixture.Store.Write(checkpoint);
+            var sports = fixture.Category("sports").Fingerprint;
+            using var refresh = fixture.Create(allowScoped: true);
+            Assert.StartsWith("Needs refresh", refresh.Status().Categories.Single(category => category.Category == "music").State);
+            refresh.Start("sports");
+            await WaitUntilIdle(refresh);
+            Assert.Null(fixture.Category("music").MusicSubgenres);
+            Assert.Equal(sports, fixture.Category("sports").Fingerprint);
+            refresh.Start("music");
+            await WaitUntilIdle(refresh);
+            Assert.True(fixture.Category("music").MusicSubgenres);
+            Assert.Equal(sports, fixture.Category("sports").Fingerprint);
+            refresh.UpdateConfiguration(() => fixture.Config.IncludeMusicSubgenres = false);
+            Assert.StartsWith("Needs refresh", refresh.Status().Categories.Single(category => category.Category == "music").State);
+            refresh.Start("music");
+            await WaitUntilIdle(refresh);
+            Assert.False(fixture.Category("music").MusicSubgenres);
+            refresh.UpdateConfiguration(() => fixture.Config.IncludeMusicSubgenres = true);
+            Assert.StartsWith("Needs refresh", refresh.Status().Categories.Single(category => category.Category == "music").State);
+            refresh.Start("music");
+            await WaitUntilIdle(refresh);
+            Assert.True(fixture.Category("music").MusicSubgenres);
+            Assert.Equal(sports, fixture.Category("sports").Fingerprint);
+        }
+
+        [Fact]
+        public async Task ChangingMusicSubgenresPreservesInterruptedImportAndSavedSiblings()
+        {
+            using var fixture = new ExperimentalImportFixture(includeMusic: true);
+            using var refresh = fixture.Create(allowScoped: true);
+            refresh.Start();
+            await WaitUntilIdle(refresh);
+            var checkpoint = fixture.Store.Read();
+            var sports = checkpoint.Categories.Single(category => category.Category == "sports").Fingerprint;
+            checkpoint.DirtyCategory = "music";
+            checkpoint.DirtyImportWasScoped = true;
+            fixture.Store.Write(checkpoint);
+            refresh.UpdateConfiguration(() => fixture.Config.IncludeMusicSubgenres = false);
+            checkpoint = fixture.Store.Read();
+            Assert.Equal("music", checkpoint.DirtyCategory);
+            Assert.True(checkpoint.DirtyImportWasScoped);
+            Assert.Equal(sports, checkpoint.Categories.Single(category => category.Category == "sports").Fingerprint);
+            Assert.True(checkpoint.Categories.Single(category => category.Category == "music").MusicSubgenres);
+            refresh.Start("music");
+            await WaitUntilIdle(refresh);
+            Assert.Equal("Completed", refresh.Status().State);
+            Assert.Null(fixture.Store.Read().DirtyCategory);
+            Assert.False(fixture.Category("music").MusicSubgenres);
+            Assert.Equal(sports, fixture.Category("sports").Fingerprint);
+        }
+
+        [Fact]
+        public async Task PartialMusicDiscoveryDoesNotClearSubgenreRefreshRequirement()
+        {
+            using var fixture = new ExperimentalImportFixture(includeMusic: true);
+            fixture.Config.IncludeMusicSubgenres = false;
+            using (var refresh = fixture.Create(allowScoped: true))
+            {
+                refresh.Start();
+                await WaitUntilIdle(refresh);
+                Assert.False(fixture.Category("music").MusicSubgenres);
+                refresh.UpdateConfiguration(() => fixture.Config.IncludeMusicSubgenres = true);
+                fixture.BrokenMusic = true;
+                refresh.Start("music");
+                await WaitUntilIdle(refresh);
+                Assert.Equal("Partial", refresh.Status().State);
+                Assert.False(fixture.Category("music").MusicSubgenres);
+            }
+            using var restarted = fixture.Create(allowScoped: true);
+            Assert.StartsWith("Needs refresh", restarted.Status().Categories.Single(category => category.Category == "music").State);
+        }
+
+        [Fact]
+        public async Task CategoryLastRefreshDatesPersistPerCategoryAndSurviveRestart()
+        {
+            using var fixture = new ExperimentalImportFixture(includeMusic: true);
+            using var refresh = fixture.Create(allowScoped: true);
+            refresh.Start();
+            await WaitUntilIdle(refresh);
+            var initialMusic = fixture.Category("music").LastRefreshUtc;
+            var initialTalk = fixture.Category("talk").LastRefreshUtc;
+            Assert.NotNull(initialMusic);
+            Assert.NotNull(initialTalk);
+            Assert.Equal(initialMusic, refresh.Status().Categories.Single(category => category.Category == "music").LastRefreshUtc);
+
+            refresh.Start("music");
+            await WaitUntilIdle(refresh);
+            var refreshedMusic = fixture.Category("music").LastRefreshUtc;
+            Assert.NotNull(refreshedMusic);
+            Assert.True(refreshedMusic.Value >= initialMusic.Value);
+            Assert.Equal(initialTalk, fixture.Category("talk").LastRefreshUtc);
+
+            using var restarted = fixture.Create(allowScoped: true);
+            Assert.Equal(refreshedMusic, restarted.Status().Categories.Single(category => category.Category == "music").LastRefreshUtc);
+            Assert.Equal(initialTalk, restarted.Status().Categories.Single(category => category.Category == "talk").LastRefreshUtc);
+        }
+
+        [Fact]
+        public async Task LimitedMusicDiscoveryRecordsSubgenreSettingAndClearsRefreshRequirement()
+        {
+            var config = new PluginConfiguration
+            {
+                SchemaVersion = 1, ConfigurationCompleted = true, EnableMusic = true,
+                TraversalDepthLimit = 5, IncludeMusicSubgenres = true
+            };
+            const string genre = "g71";
+            config.Music.Add(new CatalogSelection { Id = genre, Enabled = true });
+            var fetches = 0;
+            var directory = new TuneInDirectory(() => config, (request, _) =>
+            {
+                var index = ++fetches;
+                var id = request.Parameters.GetValueOrDefault("id");
+                var nextId = id == genre ? "c100002515" : id;
+                var row = index < 12
+                    ? $"<outline type='link' key='nextStations' text='More' URL='https://opml.radiotime.com/Browse.ashx?id={nextId}&amp;offset={index}&amp;filter=s'/>"
+                    : "<outline type='audio' guide_id='s1' text='Radio'/>";
+                return Task.FromResult(XDocument.Parse($"<opml><body>{row}</body></opml>"));
+            });
+            var channel = new TuneInChannel(directory);
+            var path = Path.Combine(Path.GetTempPath(), $"tunein-subgenre-limited-{Guid.NewGuid():N}.xml");
+            try
+            {
+                var store = new TuneInRefreshStore(path);
+                TuneInRefresh Create() => new TuneInRefresh(directory, store, () => channel,
+                    (c, folder, session, strict, token) => c.GetRefreshChannelItems(folder, session, strict, token),
+                    (_, staged, __, token) =>
+                    {
+                        var stations = ReadStagedTree(staged, token, staged.ImportRefreshLevel)[TuneInBrowsing.CategoryName("music")];
+                        Assert.Empty(stations);
+                        staged.Verify();
+                        return Task.CompletedTask;
+                    }, null);
+                using (var refresh = Create())
+                {
+                    refresh.Start("music");
+                    await WaitUntilIdle(refresh);
+                    Assert.Equal("Limited", refresh.Status().State);
+                    Assert.Contains("depth limit 5", refresh.Status().Categories.Single().LimitReason);
+                    Assert.True(store.Read().Categories.Single(category => category.Category == "music").MusicSubgenres);
+                }
+                using var restarted = Create();
+                var music = restarted.Status().Categories.Single(category => category.Category == "music");
+                Assert.Equal("Limited (imported)", music.State);
+                Assert.StartsWith("TuneIn traversal depth limit 5", music.LimitReason);
+            }
+            finally { File.Delete(path); }
+        }
+
         private static async Task WaitUntilCleanupIdle(TuneInRefresh refresh)
         {
             Assert.True(await Task.Run(() => SpinWait.SpinUntil(
@@ -1965,6 +2137,7 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             internal readonly ConcurrentQueue<string> Requests = new ConcurrentQueue<string>();
             internal Func<CancellationToken, Task> BeforeSports;
             internal bool BrokenTalk;
+            internal bool BrokenMusic;
             internal LibraryCleanupTests.LibraryProxy CleanupLibrary;
             internal readonly PluginConfiguration Config;
             internal TuneInChannel Channel => channel;
@@ -1987,6 +2160,9 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                     if (BrokenTalk && request.Parameters.GetValueOrDefault("c") == "talk")
                         return XDocument.Parse("<opml><body><outline type='link' text='Bad' "
                             + "URL='https://opml.radiotime.com/Browse.ashx?id=c1&amp;filter=bad%20value'/></body></opml>");
+                    if (BrokenMusic && request.Parameters.GetValueOrDefault("id") == "g1")
+                        return XDocument.Parse("<opml><body><outline key='related'><outline type='link' text='Bad' "
+                            + "URL='https://opml.radiotime.com/Browse.ashx?id=g2&amp;filter=bad%20value'/></outline></body></opml>");
                     if (!request.Parameters.ContainsKey("id"))
                         return XDocument.Parse("<opml><body><outline type='link' text='Subfolder' "
                             + "URL='https://opml.radiotime.com/Browse.ashx?id=c1'/></body></opml>");
@@ -2544,6 +2720,78 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                 Assert.Equal(checkpoint, File.ReadAllText(path));
             }
             finally { File.Delete(path); }
+        }
+
+        [Theory]
+        [InlineData(true, 429)]
+        [InlineData(false, 403)]
+        public async Task EmbyHttpFailureIsCapturedWithoutChangingRefreshRetryBehavior(bool timedOut, int statusCode)
+        {
+            var config = new PluginConfiguration { SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true };
+            var calls = 0;
+            var directory = new TuneInDirectory(() => config, (_, __) =>
+            {
+                calls++;
+                throw new MediaBrowser.Model.Net.HttpException("private-host-and-token")
+                {
+                    IsTimedOut = timedOut, StatusCode = (System.Net.HttpStatusCode)statusCode
+                };
+            });
+            var channel = new TuneInChannel(directory);
+            var path = Path.Combine(Path.GetTempPath(), $"tunein-http-diagnostics-{Guid.NewGuid():N}.xml");
+            var store = new TuneInRefreshStore(path);
+            try
+            {
+                using var refresh = new TuneInRefresh(directory, store, () => channel,
+                    (c, folder, session, strict, token) => c.GetRefreshChannelItems(folder, session, strict, token),
+                    (_, __, ___, ____) => throw new InvalidOperationException("Import must not run."), null);
+                refresh.Start("talk");
+                await WaitUntilIdle(refresh);
+                Assert.Equal(1, calls);
+                Assert.Equal("Error", refresh.Status().State);
+                Assert.Equal("HttpException", refresh.Status().ErrorCode);
+                var latest = refresh.LatestDiagnosticRun();
+                var pack = refresh.CaptureDiagnostics(latest.RunId, false, DateTime.UtcNow, "4.10.2.0");
+                Assert.Equal(1, pack.Refresh.EmbyHttpExceptionCount);
+                Assert.Equal(timedOut, pack.Refresh.EmbyHttpIsTimedOut);
+                Assert.Equal(statusCode, pack.Refresh.EmbyHttpStatusCode);
+                Assert.DoesNotContain("private-", Encoding.UTF8.GetString(TuneInDiagnosticFormat.Serialize(pack)));
+            }
+            finally { File.Delete(path); store.ClearDiscovery(); }
+        }
+
+        [Fact]
+        public async Task EmbyHttpMetadataSurvivesExistingInterruptionRetryAndResetsOnNextRun()
+        {
+            var config = new PluginConfiguration { SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true };
+            var calls = 0;
+            var directory = new TuneInDirectory(() => config, (_, __) =>
+            {
+                if (++calls == 1) throw new IOException("private-wrapper",
+                    new MediaBrowser.Model.Net.HttpException("private-transport") { IsTimedOut = true });
+                return Task.FromResult(XDocument.Parse("<opml><body><outline type='audio' guide_id='s1' text='Radio'/></body></opml>"));
+            });
+            var channel = new TuneInChannel(directory);
+            var path = Path.Combine(Path.GetTempPath(), $"tunein-http-retry-{Guid.NewGuid():N}.xml");
+            var store = new TuneInRefreshStore(path);
+            try
+            {
+                using var refresh = new TuneInRefresh(directory, store, () => channel,
+                    (c, folder, session, strict, token) => c.GetRefreshChannelItems(folder, session, strict, token),
+                    (_, staged, __, token) => { ReadStagedTree(staged, token); return Task.CompletedTask; }, null);
+                refresh.Start("talk");
+                await WaitUntilIdle(refresh);
+                Assert.Equal("Completed", refresh.Status().State);
+                Assert.Equal(2, calls);
+                var latest = refresh.LatestDiagnosticRun();
+                Assert.Equal(1, latest.EmbyHttpExceptionCount);
+                Assert.True(latest.EmbyHttpIsTimedOut);
+                Assert.Null(latest.EmbyHttpStatusCode);
+                refresh.Start("talk");
+                await WaitUntilIdle(refresh);
+                Assert.Equal(0, refresh.LatestDiagnosticRun().EmbyHttpExceptionCount);
+            }
+            finally { store.Clear(); store.ClearDiscovery(); store.ClearRecovery(); }
         }
 
         [Fact]
@@ -3875,6 +4123,74 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
         }
 
         [Fact]
+        public async Task IncreasingCatalogLimitWakesQueuedRequests()
+        {
+            var now = new DateTime(2026, 11, 18, 8, 0, 0, DateTimeKind.Utc);
+            var limit = 1;
+            var pacer = new TuneInRequestPacer(() => now, (duration, _) =>
+            {
+                now += duration;
+                return Task.CompletedTask;
+            }, () => limit);
+            var timings = new TuneInRefreshTimings();
+            var first = new TaskCompletionSource<HttpResponseInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var one = pacer.SendAsync(() => first.Task, 1, CancellationToken.None, true, timings);
+            var two = pacer.SendAsync(() =>
+            {
+                started.TrySetResult(true);
+                return Task.FromResult(new HttpResponseInfo { StatusCode = HttpStatusCode.OK });
+            }, 1, CancellationToken.None, true, timings);
+            Assert.False(started.Task.IsCompleted);
+            limit = 2;
+            pacer.ConfigurationChanged();
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            using (await two) { }
+            first.SetResult(new HttpResponseInfo { StatusCode = HttpStatusCode.OK });
+            using (await one) { }
+        }
+
+        [Fact]
+        public async Task ConfiguredParallelLimitStaggersStartsAndAppliesAfterRateLimitRecovery()
+        {
+            var now = new DateTime(2026, 11, 18, 8, 0, 0, DateTimeKind.Utc);
+            var limit = 2;
+            var pacer = new TuneInRequestPacer(() => now, (duration, _) =>
+            {
+                now += duration;
+                return Task.CompletedTask;
+            }, () => limit);
+            var timings = new TuneInRefreshTimings();
+            using (await pacer.SendAsync(() => Task.FromResult(new HttpResponseInfo
+                { StatusCode = (HttpStatusCode)429 }), 3, CancellationToken.None, true, timings)) { }
+            for (var i = 0; i < 20; i++)
+                using (await pacer.SendAsync(() => Task.FromResult(new HttpResponseInfo
+                    { StatusCode = HttpStatusCode.OK }), 3, CancellationToken.None, true, timings)) { }
+
+            var first = new TaskCompletionSource<HttpResponseInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var second = new TaskCompletionSource<HttpResponseInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var started = new TaskCompletionSource<DateTime>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var one = pacer.SendAsync(() => first.Task, 3, CancellationToken.None, true, timings);
+            var firstStart = now;
+            var two = pacer.SendAsync(() => second.Task, 3, CancellationToken.None, true, timings);
+            Assert.True(now >= firstStart.AddSeconds(3));
+            var third = pacer.SendAsync(() =>
+            {
+                started.TrySetResult(now);
+                return Task.FromResult(new HttpResponseInfo { StatusCode = HttpStatusCode.OK });
+            }, 3, CancellationToken.None, true, timings);
+            Assert.False(started.Task.IsCompleted);
+            limit = 1;
+            first.SetResult(new HttpResponseInfo { StatusCode = HttpStatusCode.OK });
+            using (await one) { }
+            Assert.False(started.Task.IsCompleted);
+            second.SetResult(new HttpResponseInfo { StatusCode = HttpStatusCode.OK });
+            using (await two) { }
+            Assert.True(await started.Task.WaitAsync(TimeSpan.FromSeconds(5)) >= firstStart.AddSeconds(6));
+            using (await third) { }
+        }
+
+        [Fact]
         public async Task ParallelRequestsKeepGlobalSpacingAndDrainAfterRateLimit()
         {
             var now = new DateTime(2026, 11, 18, 8, 0, 0, DateTimeKind.Utc);
@@ -3883,7 +4199,7 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             {
                 now += duration;
                 return Task.CompletedTask;
-            });
+            }, () => 4);
             var timings = new TuneInRefreshTimings(TimeSpan.FromSeconds(75));
             var first = new TaskCompletionSource<HttpResponseInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
             var second = new TaskCompletionSource<HttpResponseInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -3921,6 +4237,22 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             using var recovered = await five;
             using var alsoRecovered = await six;
             Assert.Equal(TimeSpan.FromSeconds(75), timings.RateLimitWait);
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(5)]
+        public async Task InvalidCatalogConcurrencyStopsRefresh(int value)
+        {
+            using var fixture = new ExperimentalImportFixture();
+            fixture.Config.MaximumSimultaneousCatalogRequests = value;
+            using var refresh = fixture.Create(allowScoped: true);
+            refresh.Start();
+            await WaitUntilIdle(refresh);
+            Assert.Equal("Error", refresh.Status().State);
+            Assert.Contains("maximum simultaneous catalog requests", refresh.Status().Phase);
+            Assert.Equal(0, fixture.Fetches);
+            Assert.Equal(value, fixture.Config.MaximumSimultaneousCatalogRequests);
         }
 
         [Fact]
@@ -4525,6 +4857,483 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
         }
 
         [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ForbiddenDiscoveryCheckpointsAndResumesWithoutImportingIncompletePages(bool retry)
+        {
+            var config = new PluginConfiguration { SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true,
+                EnableForbiddenRetries = retry, MaximumForbiddenRetries = 1 };
+            var now = DateTime.UtcNow;
+            var pacer = new TuneInRequestPacer(() => now, (wait, _) =>
+            {
+                now += wait;
+                return Task.CompletedTask;
+            }, forbiddenCooldownEnabled: () => retry);
+            var requests = new List<string>();
+            var requestTimes = new List<DateTime>();
+            var fail = true;
+            var imports = 0;
+            var path = Path.Combine(Environment.CurrentDirectory, "test-forbidden-" + Guid.NewGuid().ToString("N"));
+            var store = new TuneInRefreshStore(path);
+            var directory = new TuneInDirectory(() => config, (request, token, timings) =>
+                TuneInRequests.ReadCatalogAsync(pacer, _ =>
+                {
+                    var id = request.Parameters.GetValueOrDefault("id");
+                    requests.Add(id ?? "talk");
+                    requestTimes.Add(now);
+                    var status = id == "c1" && fail ? HttpStatusCode.Forbidden : HttpStatusCode.OK;
+                    var xml = id == null
+                        ? "<opml><body><outline type='link' URL='https://opml.radiotime.com/Browse.ashx?id=c1'/></body></opml>"
+                        : "<opml><body><outline type='audio' guide_id='s1' text='Radio'/></body></opml>";
+                    return Task.FromResult(new HttpResponseInfo { StatusCode = status,
+                        Content = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(xml)) });
+                }, 1, token, TimeSpan.FromSeconds(10), timings));
+            var channel = new TuneInChannel(directory);
+            TuneInRefresh NewRefresh() => new TuneInRefresh(directory, store, () => channel,
+                (c, folder, session, strict, token) => c.GetRefreshChannelItems(folder, session, strict, token),
+                (_, staged, __, token) => { ReadStagedTree(staged, token); imports++; return Task.CompletedTask; },
+                null, clock: () => now);
+            try
+            {
+                using (var refresh = NewRefresh())
+                {
+                    refresh.Start("talk");
+                    await WaitUntilIdle(refresh);
+                    Assert.Equal("Error", refresh.Status().State);
+                    Assert.Equal(403, refresh.Status().LastHttpStatus);
+                    Assert.Contains("HTTP 403", refresh.GetFailureLog().Text);
+                    Assert.Equal(0, imports);
+                    Assert.False(refresh.Status().HasSuccessfulCategoryRefresh);
+                    Assert.Single(store.ReadDiscovery(directory.Snapshot().DiscoveryKey, "talk", now, TimeSpan.FromHours(48)).Pages);
+                    Assert.Equal(retry ? 3 : 2, requests.Count);
+                    if (retry) Assert.True(requestTimes[2] - requestTimes[1] >= TimeSpan.FromSeconds(60));
+                }
+                fail = false;
+                using (var refresh = NewRefresh())
+                {
+                    refresh.Start("talk");
+                    await WaitUntilIdle(refresh);
+                    Assert.Equal("Completed", refresh.Status().State);
+                    Assert.True(refresh.Status().Resumed);
+                    Assert.Equal(1, imports);
+                    Assert.Equal(1, requests.Count(id => id == "talk"));
+                }
+            }
+            finally { store.Clear(); store.ClearDiscovery(); store.ClearRecovery(); }
+        }
+
+        [Theory]
+        [InlineData(408)]
+        [InlineData(429)]
+        [InlineData(504)]
+        [InlineData(0)]
+        public async Task ProviderDiscoveryFailureCheckpointsAndResumesWithoutImportingIncompletePages(int code)
+        {
+            var config = new PluginConfiguration
+            {
+                SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true,
+                MaximumConsecutiveRateLimitRetries = code == 0 ? 1 : 0,
+                MaximumRateLimitWaitMinutes = 5
+            };
+            var now = DateTime.UtcNow;
+            var pacer = new TuneInRequestPacer(() => now, (wait, _) =>
+            {
+                now += wait;
+                return Task.CompletedTask;
+            });
+            var requests = new List<string>();
+            var fail = true;
+            var imports = 0;
+            var path = Path.Combine(Environment.CurrentDirectory, "test-provider-checkpoint-" + Guid.NewGuid().ToString("N"));
+            var store = new TuneInRefreshStore(path);
+            var directory = new TuneInDirectory(() => config, (request, token, timings) =>
+                TuneInRequests.ReadCatalogAsync(pacer, _ =>
+                {
+                    var id = request.Parameters.GetValueOrDefault("id");
+                    requests.Add(id ?? "talk");
+                    var status = id == "c1" && fail ? (HttpStatusCode)(code == 0 ? 429 : code) : HttpStatusCode.OK;
+                    var xml = id == null
+                        ? "<opml><body><outline type='link' URL='https://opml.radiotime.com/Browse.ashx?id=c1'/></body></opml>"
+                        : "<opml><body><outline type='audio' guide_id='s1' text='Radio'/></body></opml>";
+                    return Task.FromResult(new HttpResponseInfo
+                    {
+                        StatusCode = status,
+                        Headers = code == 0 && status == (HttpStatusCode)429
+                            ? new Dictionary<string, string> { ["Retry-After"] = "600" } : null,
+                        Content = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(xml))
+                    });
+                }, 1, token, TimeSpan.FromSeconds(10), timings));
+            var channel = new TuneInChannel(directory);
+            TuneInRefresh NewRefresh() => new TuneInRefresh(directory, store, () => channel,
+                (c, folder, session, strict, token) => c.GetRefreshChannelItems(folder, session, strict, token),
+                (_, staged, __, token) => { ReadStagedTree(staged, token); imports++; return Task.CompletedTask; },
+                null, clock: () => now);
+            try
+            {
+                using (var refresh = NewRefresh())
+                {
+                    refresh.Start("talk");
+                    await WaitUntilIdle(refresh);
+                    Assert.Equal("Error", refresh.Status().State);
+                    Assert.Equal(code == 0 ? "TuneInRateLimitWaitExceededException" : "TuneInProviderResponseException",
+                        refresh.Status().ErrorCode);
+                    Assert.Equal(0, imports);
+                    Assert.False(refresh.Status().HasSuccessfulCategoryRefresh);
+                    Assert.Single(store.ReadDiscovery(directory.Snapshot().DiscoveryKey, "talk", now, TimeSpan.FromHours(48)).Pages);
+                    Assert.Equal(2, requests.Count);
+                }
+                fail = false;
+                if (code == 0) now = now.AddMinutes(10);
+                using (var refresh = NewRefresh())
+                {
+                    refresh.Start("talk");
+                    await WaitUntilIdle(refresh);
+                    Assert.Equal("Completed", refresh.Status().State);
+                    Assert.True(refresh.Status().Resumed);
+                    Assert.Equal(1, imports);
+                    Assert.Equal(1, requests.Count(id => id == "talk"));
+                }
+            }
+            finally { store.Clear(); store.ClearDiscovery(); store.ClearRecovery(); }
+        }
+
+        [Theory]
+        [InlineData("cancel")]
+        [InlineData("scope")]
+        [InlineData("other")]
+        [InlineData("cancel408")]
+        [InlineData("scope429")]
+        [InlineData("cancel504")]
+        [InlineData("scopebudget")]
+        public async Task ForbiddenCheckpointHonorsCancellationScopeAndOtherFailures(string reason)
+        {
+            var config = new PluginConfiguration { SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true,
+                MaximumConsecutiveRateLimitRetries = 0, EnableForbiddenRetries = false };
+            var path = Path.Combine(Environment.CurrentDirectory, "test-forbidden-scope-" + Guid.NewGuid().ToString("N"));
+            var store = new TuneInRefreshStore(path);
+            TuneInRefresh refresh = null;
+            var directory = new TuneInDirectory(() => config, (request, _) =>
+            {
+                if (!request.Parameters.ContainsKey("id"))
+                    return Task.FromResult(XDocument.Parse("<opml><body><outline type='link' URL='https://opml.radiotime.com/Browse.ashx?id=c1'/></body></opml>"));
+                if (reason.StartsWith("cancel")) refresh.Cancel();
+                if (reason.StartsWith("scope")) config.EnableSports = true;
+                if (reason == "other") throw new InvalidOperationException("Other discovery failure");
+                if (reason.EndsWith("budget")) throw new TuneInRateLimitWaitExceededException();
+                if (reason.EndsWith("408")) throw new TuneInProviderResponseException(408);
+                if (reason.EndsWith("429")) throw new TuneInProviderResponseException(429);
+                if (reason.EndsWith("504")) throw new TuneInProviderResponseException(504);
+                throw new TuneInProviderResponseException(403);
+            });
+            var channel = new TuneInChannel(directory);
+            try
+            {
+                using (refresh = new TuneInRefresh(directory, store, () => channel,
+                    (c, folder, session, strict, token) => c.GetRefreshChannelItems(folder, session, strict, token),
+                    (_, __, ___, ____) => throw new Exception("Incomplete discovery must not import."), null))
+                {
+                    refresh.Start("talk");
+                    await WaitUntilIdle(refresh);
+                    Assert.Equal(reason == "other" ? "Error" : "Cancelled", refresh.Status().State);
+                    Assert.False(File.Exists(path + ".discovery"));
+                }
+            }
+            finally { store.Clear(); store.ClearDiscovery(); store.ClearRecovery(); }
+        }
+
+        [Theory]
+        [InlineData(403)]
+        [InlineData(408)]
+        [InlineData(429)]
+        [InlineData(504)]
+        [InlineData(0)]
+        public async Task ForbiddenCheckpointWriteFailurePreservesProviderFailure(int code)
+        {
+            var config = new PluginConfiguration { SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true,
+                MaximumConsecutiveRateLimitRetries = 0, EnableForbiddenRetries = false };
+            var path = Path.Combine(Environment.CurrentDirectory, "test-forbidden-write-" + Guid.NewGuid().ToString("N"));
+            var store = new TuneInRefreshStore(path);
+            var directory = new TuneInDirectory(() => config, (request, _) =>
+            {
+                if (!request.Parameters.ContainsKey("id"))
+                    return Task.FromResult(XDocument.Parse("<opml><body><outline type='link' URL='https://opml.radiotime.com/Browse.ashx?id=c1'/></body></opml>"));
+                Directory.CreateDirectory(path + ".discovery.tmp");
+                if (code == 0) throw new TuneInRateLimitWaitExceededException();
+                throw new TuneInProviderResponseException(code);
+            });
+            var channel = new TuneInChannel(directory);
+            try
+            {
+                var now = DateTime.UtcNow;
+                store.WriteDiscovery(new TuneInDiscoveryCheckpoint
+                {
+                    ConfigurationKey = directory.Snapshot().DiscoveryKey, RequestedCategory = "talk",
+                    CurrentCategory = "talk", StartedUtc = now, SavedUtc = now,
+                    Pages = new List<TuneInCachedPage> { new TuneInCachedPage
+                    {
+                        Key = new string('0', 64), SavedUtc = now,
+                        Bytes = System.Text.Encoding.UTF8.GetBytes("<opml><body/></opml>")
+                    } }
+                });
+                var original = File.ReadAllText(path + ".discovery");
+                using var refresh = new TuneInRefresh(directory, store, () => channel,
+                    (c, folder, session, strict, token) => c.GetRefreshChannelItems(folder, session, strict, token),
+                    (_, __, ___, ____) => throw new Exception("Incomplete discovery must not import."), null);
+                refresh.Start("talk");
+                await WaitUntilIdle(refresh);
+                Assert.Equal("Error", refresh.Status().State);
+                Assert.Equal(code == 0 ? "TuneInRateLimitWaitExceededException" : "TuneInProviderResponseException",
+                    refresh.Status().ErrorCode);
+                if (code != 0) Assert.Contains("HTTP " + code, refresh.GetFailureLog().Text);
+                Assert.Equal(original, File.ReadAllText(path + ".discovery"));
+            }
+            finally
+            {
+                store.Clear(); store.ClearDiscovery(); store.ClearRecovery();
+                if (Directory.Exists(path + ".discovery.tmp")) Directory.Delete(path + ".discovery.tmp");
+            }
+        }
+
+        [Fact]
+        public async Task ForbiddenDiscoveryDrainsConcurrentReadersBeforeCheckpointingAdmittedPages()
+        {
+            var config = new PluginConfiguration { SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true,
+                EnableForbiddenRetries = false };
+            var path = Path.Combine(Environment.CurrentDirectory, "test-forbidden-drain-" + Guid.NewGuid().ToString("N"));
+            var store = new TuneInRefreshStore(path);
+            var good = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var thirdStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var thirdCancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var forbidden = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var directory = new TuneInDirectory(() => config, async (request, token) =>
+            {
+                var id = request.Parameters.GetValueOrDefault("id");
+                if (id == null)
+                    return XDocument.Parse("<opml><body>" + string.Concat(new[] { "c1", "c2", "c3" }.Select(child =>
+                        "<outline type='link' URL='https://opml.radiotime.com/Browse.ashx?id=" + child + "'/>")) + "</body></opml>");
+                if (id == "c1")
+                {
+                    good.TrySetResult(true);
+                    return XDocument.Parse("<opml><body/></opml>");
+                }
+                if (id == "c2")
+                {
+                    await good.Task;
+                    await thirdStarted.Task;
+                    forbidden.TrySetResult(true);
+                    throw new TuneInProviderResponseException(403);
+                }
+                thirdStarted.TrySetResult(true);
+                using (token.Register(() => thirdCancelled.TrySetResult(true)))
+                    await release.Task;
+                return XDocument.Parse("<opml><body/></opml>");
+            });
+            var channel = new TuneInChannel(directory);
+            try
+            {
+                using var refresh = new TuneInRefresh(directory, store, () => channel,
+                    (c, folder, session, strict, token) => c.GetRefreshChannelItems(folder, session, strict, token),
+                    (_, __, ___, ____) => throw new Exception("Incomplete discovery must not import."), null);
+                refresh.Start("talk");
+                await forbidden.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await thirdCancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(File.Exists(path + ".discovery"));
+                release.TrySetResult(true);
+                await WaitUntilIdle(refresh);
+                Assert.Equal("Error", refresh.Status().State);
+                Assert.Equal(2, store.ReadDiscovery(directory.Snapshot().DiscoveryKey, "talk", DateTime.UtcNow,
+                    TimeSpan.FromHours(48)).Pages.Count);
+            }
+            finally { release.TrySetResult(true); store.Clear(); store.ClearDiscovery(); store.ClearRecovery(); }
+        }
+
+        [Fact]
+        public async Task CancellationStopsSharedForbiddenCooldownWait()
+        {
+            var now = DateTime.UtcNow;
+            var waiting = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var pacer = new TuneInRequestPacer(() => now, (_, token) =>
+            {
+                waiting.TrySetResult(true);
+                return Task.Delay(Timeout.Infinite, token);
+            }, forbiddenCooldownEnabled: () => true);
+            using (await pacer.SendAsync(() => Task.FromResult(new HttpResponseInfo { StatusCode = HttpStatusCode.Forbidden }),
+                1, CancellationToken.None, true, new TuneInRefreshTimings())) { }
+            using var cancel = new CancellationTokenSource();
+            var started = false;
+            var queued = pacer.SendAsync(() =>
+            {
+                started = true;
+                return Task.FromResult(new HttpResponseInfo { StatusCode = HttpStatusCode.OK });
+            }, 1, cancel.Token, true, new TuneInRefreshTimings());
+            await waiting.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            cancel.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queued);
+            Assert.False(started);
+        }
+
+        [Fact]
+        public async Task ForbiddenCooldownGatesQueuedCatalogButNotPlaybackAndExtendsForInflightFailures()
+        {
+            var start = DateTime.UtcNow;
+            long ticks = start.Ticks;
+            var waits = new ConcurrentQueue<TimeSpan>();
+            using var waitSignal = new SemaphoreSlim(0);
+            var pacer = new TuneInRequestPacer(() => new DateTime(Interlocked.Read(ref ticks), DateTimeKind.Utc),
+                (duration, token) =>
+                {
+                    waits.Enqueue(duration);
+                    waitSignal.Release();
+                    return Task.Delay(Timeout.Infinite, token);
+                }, () => 2, () => true);
+            var timings = new TuneInRefreshTimings(TimeSpan.Zero);
+            var first = new TaskCompletionSource<HttpResponseInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var second = new TaskCompletionSource<HttpResponseInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var queuedStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var one = pacer.SendAsync(() => first.Task, 1, CancellationToken.None, true, timings);
+            Interlocked.Exchange(ref ticks, start.AddSeconds(1).Ticks);
+            var two = pacer.SendAsync(() => second.Task, 1, CancellationToken.None, true, timings);
+            var queued = pacer.SendAsync(() =>
+            {
+                queuedStarted.TrySetResult(true);
+                return Task.FromResult(new HttpResponseInfo { StatusCode = HttpStatusCode.OK });
+            }, 1, CancellationToken.None, true, timings);
+            async Task WaitFor(TimeSpan expected)
+            {
+                while (true)
+                {
+                    Assert.True(await waitSignal.WaitAsync(TimeSpan.FromSeconds(5)));
+                    while (waits.TryDequeue(out var duration))
+                        if (duration == expected) return;
+                }
+            }
+            first.SetResult(new HttpResponseInfo { StatusCode = HttpStatusCode.Forbidden });
+            using (await one) { }
+            await WaitFor(TimeSpan.FromSeconds(60));
+            Assert.False(queuedStarted.Task.IsCompleted);
+            Assert.Equal("Waiting for TuneIn retry delay", timings.DescribeWait());
+            Interlocked.Exchange(ref ticks, start.AddSeconds(2).Ticks);
+            using (await pacer.SendAsync(() => Task.FromResult(new HttpResponseInfo { StatusCode = HttpStatusCode.OK }),
+                1, CancellationToken.None)) { }
+            Interlocked.Exchange(ref ticks, start.AddSeconds(20).Ticks);
+            second.SetResult(new HttpResponseInfo { StatusCode = HttpStatusCode.Forbidden });
+            using (await two) { }
+            await WaitFor(TimeSpan.FromSeconds(60));
+            Interlocked.Exchange(ref ticks, start.AddSeconds(62).Ticks);
+            pacer.ConfigurationChanged();
+            await WaitFor(TimeSpan.FromSeconds(18));
+            Assert.False(queuedStarted.Task.IsCompleted);
+            Interlocked.Exchange(ref ticks, start.AddSeconds(80).Ticks);
+            pacer.ConfigurationChanged();
+            await queuedStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            using (await queued) { }
+            Assert.Equal(TimeSpan.Zero, timings.RateLimitWait);
+        }
+
+        [Theory]
+        [InlineData(false, 403, 1)]
+        [InlineData(true, 429, 30)]
+        public async Task DisabledForbiddenCooldownAndRateLimitCooldownRemainIndependent(bool enabled, int status, int expectedSeconds)
+        {
+            var now = DateTime.UtcNow;
+            var start = now;
+            var pacer = new TuneInRequestPacer(() => now, (wait, _) =>
+            {
+                now += wait;
+                return Task.CompletedTask;
+            }, forbiddenCooldownEnabled: () => enabled);
+            using (await pacer.SendAsync(() => Task.FromResult(new HttpResponseInfo { StatusCode = (HttpStatusCode)status }),
+                1, CancellationToken.None, true, new TuneInRefreshTimings())) { }
+            using (await pacer.SendAsync(() => Task.FromResult(new HttpResponseInfo { StatusCode = HttpStatusCode.OK }),
+                1, CancellationToken.None, true, new TuneInRefreshTimings())) { }
+            Assert.Equal(start.AddSeconds(expectedSeconds), now);
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        [InlineData(5)]
+        [InlineData(10)]
+        [InlineData(20)]
+        public async Task ForbiddenRetriesAreBoundedAcrossPagesAndSessions(int limit)
+        {
+            var timings = new TuneInRefreshTimings();
+            var waits = new List<TimeSpan>();
+            TuneInCatalogueSession Session() => new TuneInCatalogueSession(null, TimeSpan.FromMinutes(15), () => DateTime.UtcNow,
+                timings: timings, maxForbiddenRetries: limit,
+                forbiddenDelay: (duration, _) => { waits.Add(duration); return Task.CompletedTask; });
+            var attempts = 0;
+            var session = Session();
+            for (var i = 0; i < limit; i++)
+            {
+                var request = new DirectoryRequest();
+                request.Parameters["id"] = "page" + i;
+                var first = true;
+                await session.FetchAsync(request, () =>
+                {
+                    attempts++;
+                    if (first) { first = false; throw new TuneInProviderResponseException(403); }
+                    return Task.FromResult(XDocument.Parse("<opml><body/></opml>"));
+                }, CancellationToken.None);
+            }
+            await Assert.ThrowsAsync<TuneInProviderResponseException>(() => Session().FetchAsync(new DirectoryRequest(), () =>
+            {
+                attempts++;
+                throw new TuneInProviderResponseException(403);
+            }, CancellationToken.None));
+            Assert.Equal(2 * limit + 1, attempts);
+            Assert.Equal(limit, waits.Count);
+            Assert.All(waits, duration => Assert.Equal(TimeSpan.FromSeconds(60), duration));
+        }
+
+        [Fact]
+        public async Task CancellingForbiddenWaitPreventsAnotherAttempt()
+        {
+            using var cancellation = new CancellationTokenSource();
+            var attempts = 0;
+            var session = new TuneInCatalogueSession(null, TimeSpan.FromMinutes(15), () => DateTime.UtcNow,
+                timings: new TuneInRefreshTimings(), maxForbiddenRetries: 1,
+                forbiddenDelay: (_, token) => { cancellation.Cancel(); return Task.Delay(1, token); });
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => session.FetchAsync(new DirectoryRequest(), () =>
+            {
+                attempts++;
+                throw new TuneInProviderResponseException(403);
+            }, cancellation.Token));
+            Assert.Equal(1, attempts);
+        }
+
+        [Fact]
+        public async Task ConcurrentForbiddenFailuresShareOneRetryBudget()
+        {
+            var waiting = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var timings = new TuneInRefreshTimings();
+            var session = new TuneInCatalogueSession(null, TimeSpan.FromMinutes(15), () => DateTime.UtcNow,
+                timings: timings, maxForbiddenRetries: 1,
+                forbiddenDelay: (_, __) => { waiting.TrySetResult(true); return release.Task; });
+            var firstAttempts = 0;
+            var firstRequest = new DirectoryRequest();
+            firstRequest.Parameters["id"] = "first";
+            var first = session.FetchAsync(firstRequest, () =>
+            {
+                if (++firstAttempts == 1) throw new TuneInProviderResponseException(403);
+                return Task.FromResult(XDocument.Parse("<opml><body/></opml>"));
+            }, CancellationToken.None);
+            await waiting.Task;
+            Assert.Equal("Waiting for TuneIn retry delay", timings.DescribeWait());
+            var secondRequest = new DirectoryRequest();
+            secondRequest.Parameters["id"] = "second";
+            await Assert.ThrowsAsync<TuneInProviderResponseException>(() => session.FetchAsync(secondRequest,
+                () => throw new TuneInProviderResponseException(403), CancellationToken.None));
+            release.TrySetResult(true);
+            await first;
+            Assert.Equal(2, firstAttempts);
+            Assert.Equal(1, timings.ForbiddenRetries);
+            Assert.Null(timings.DescribeWait());
+        }
+
+        [Theory]
         [InlineData(0)]
         [InlineData(7)]
         public async Task LastKnownEmbyCountSurvivesFailedReadsRestartAndReconciliation(int inventory)
@@ -4961,10 +5770,10 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             }
 
             [Fact]
-            public void RefreshRoutesRequireAdministratorAndRejectMissingRequestContext()
+            public async Task RefreshRoutesRequireAdministratorAndRejectMissingRequestContext()
             {
                 foreach (var route in new[] { typeof(GetTuneInRefreshStatus), typeof(StartTuneInRefresh),
-                    typeof(GetTuneInRefreshFailureLog), typeof(CancelTuneInRefresh), typeof(SetTuneInSettingsLock), typeof(OpenTuneInSettingsPanel),
+                    typeof(GetTuneInRefreshFailureLog), typeof(GetTuneInResponseDiagnostics), typeof(CompareTuneInResponseDiagnostics), typeof(CancelTuneInRefresh), typeof(SetTuneInSettingsLock), typeof(OpenTuneInSettingsPanel),
                     typeof(SetTuneInOptionalChecksPreference) })
                     Assert.Equal("Admin", Assert.Single(route.GetCustomAttributes(typeof(AuthenticatedAttribute), false).Cast<AuthenticatedAttribute>()).Roles);
 
@@ -4976,6 +5785,8 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                 var service = new TuneInRefreshService(refresh);
                 Assert.Throws<UnauthorizedAccessException>(() => service.Get(new GetTuneInRefreshStatus()));
                 Assert.Throws<UnauthorizedAccessException>(() => service.Get(new GetTuneInRefreshFailureLog()));
+                Assert.Throws<UnauthorizedAccessException>(() => service.Get(new GetTuneInResponseDiagnostics()));
+                await Assert.ThrowsAsync<UnauthorizedAccessException>(() => service.Post(new CompareTuneInResponseDiagnostics()));
                 Assert.Throws<UnauthorizedAccessException>(() => service.Post(new StartTuneInRefresh()));
                 Assert.Throws<UnauthorizedAccessException>(() => service.Post(new StartTuneInRefresh { Category = "talk" }));
                 Assert.Throws<UnauthorizedAccessException>(() => service.Post(new CancelTuneInRefresh()));

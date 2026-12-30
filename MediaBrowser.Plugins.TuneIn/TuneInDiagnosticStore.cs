@@ -3,10 +3,12 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Runtime.InteropServices;
+using System.Runtime.Serialization;
+using System.Security;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Xml;
 
 namespace MediaBrowser.Plugins.TuneIn
 {
@@ -36,7 +38,11 @@ namespace MediaBrowser.Plugins.TuneIn
     {
         public bool CaptureAvailable { get; set; }
         public string StorageError { get; set; }
-        public bool HasStoredPacks { get; set; }
+        public bool? HasStoredPacks { get; set; }
+        public int UnreadablePacks { get; set; }
+        public int FutureDatedPacks { get; set; }
+        // Raw persisted DiagnosticsIssueRepository (including invalid values) so open pages can resync it.
+        public string SavedRepository { get; set; }
         public TuneInDiagnosticRun LatestRefresh { get; set; }
         public TuneInDiagnosticPackInfo[] Packs { get; set; }
         public string Repository { get; set; }
@@ -56,9 +62,6 @@ namespace MediaBrowser.Plugins.TuneIn
         private readonly object gate;
         private readonly Func<DateTime> clock;
 
-        [DllImport("libc", SetLastError = true)]
-        private static extern int chmod(string path, uint mode);
-
         internal TuneInDiagnosticStore(string directory, Func<DateTime> clock = null)
         {
             this.directory = Path.GetFullPath(directory ?? throw new ArgumentNullException(nameof(directory)));
@@ -66,19 +69,20 @@ namespace MediaBrowser.Plugins.TuneIn
             this.clock = clock ?? (() => DateTime.UtcNow);
         }
 
-        internal TuneInDiagnosticPackInfo[] List()
-        {
-            lock (gate) return Prune().Select(e => Info(e.Pack, e.Bytes)).ToArray();
-        }
+        internal TuneInDiagnosticPackInfo[] List() => List(out _, out _);
 
-        internal bool HasStoredPacks()
+        internal TuneInDiagnosticPackInfo[] List(out int unreadable) => List(out unreadable, out _);
+
+        internal TuneInDiagnosticPackInfo[] List(out int unreadable, out bool hasStoredPacks)
         {
             lock (gate)
             {
-                if (!StorageDirectoryExists()) return false;
-                EnsureDirectory();
-                return Directory.EnumerateFiles(directory, "*.json", SearchOption.TopDirectoryOnly)
-                    .Any(path => Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out _));
+                using (var storage = OpenStorage())
+                {
+                    CleanupTemporaryFiles(storage);
+                    return Prune(storage, out unreadable, false, 0, out hasStoredPacks)
+                        .Select(e => Info(e.Pack, e.Bytes)).ToArray();
+                }
             }
         }
 
@@ -92,27 +96,25 @@ namespace MediaBrowser.Plugins.TuneIn
                 token.ThrowIfCancellationRequested();
                 if (pack.CapturedUtc > clock().AddMinutes(5) || clock() - pack.CapturedUtc >= TimeSpan.FromDays(RetentionDays))
                     throw new InvalidDataException("The diagnostic capture timestamp is outside its retention window.");
-                EnsureDirectory();
-                var target = FilePath(pack.Id);
-                var temporary = Path.Combine(directory, pack.Id + ".tmp");
-                try
+                using (var storage = OpenStorage())
                 {
-                    using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    CleanupTemporaryFiles(storage);
+                    var temporary = pack.Id + ".tmp";
+                    try
                     {
-                        Restrict(temporary, false);
+                        using (var stream = storage.CreateNew(temporary))
+                        {
+                            token.ThrowIfCancellationRequested();
+                            stream.Write(bytes, 0, bytes.Length);
+                            stream.Flush(true);
+                        }
                         token.ThrowIfCancellationRequested();
-                        stream.Write(bytes, 0, bytes.Length);
-                        stream.Flush(true);
+                        Prune(storage, out _, true, bytes.Length, out _);
+                        storage.MoveNew(temporary, pack.Id + ".json");
+                        return Preview(pack, bytes);
                     }
-                    token.ThrowIfCancellationRequested();
-                    File.Move(temporary, target);
+                    finally { storage.Delete(temporary); }
                 }
-                finally
-                {
-                    if (File.Exists(temporary)) File.Delete(temporary);
-                }
-                Prune(pack.Id);
-                return Preview(pack, bytes);
             }
         }
 
@@ -121,10 +123,17 @@ namespace MediaBrowser.Plugins.TuneIn
             lock (gate)
             {
                 ValidateId(id);
-                var entries = Prune();
-                var entry = entries.SingleOrDefault(e => e.Pack.Id == id);
-                if (entry.Pack == null) throw new InvalidOperationException("The diagnostic pack expired or was deleted. Reload saved packs.");
-                return Preview(entry.Pack, entry.Bytes);
+                using (var storage = OpenStorage())
+                {
+                    if (!TryReadPack(storage, id + ".json", out var entry, out _, out _))
+                        throw new InvalidOperationException("The diagnostic pack could not be safely read. Reload saved packs or remove unreadable entries.");
+                    if (clock() - entry.Pack.CapturedUtc >= TimeSpan.FromDays(RetentionDays))
+                    {
+                        storage.Delete(id + ".json");
+                        throw new InvalidOperationException("The diagnostic pack expired or was deleted. Reload saved packs.");
+                    }
+                    return Preview(entry.Pack, entry.Bytes);
+                }
             }
         }
 
@@ -134,69 +143,135 @@ namespace MediaBrowser.Plugins.TuneIn
             {
                 if (all)
                 {
-                    if (!StorageDirectoryExists()) return;
-                    EnsureDirectory();
-                    foreach (var path in Directory.EnumerateFiles(directory, "*.json", SearchOption.TopDirectoryOnly)
-                        .Where(path => Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out _)))
-                    { RejectReparse(path); File.Delete(path); }
+                    using (var storage = OpenStorage())
+                        foreach (var name in Paths(storage))
+                            storage.Delete(name);
                     return;
                 }
                 var preview = Read(id);
                 if (preview.Revision != revision) throw new InvalidOperationException("The diagnostic pack changed. Review it again before deletion.");
-                File.Delete(FilePath(id));
+                using (var storage = OpenStorage()) storage.Delete(id + ".json");
             }
         }
 
-        private (TuneInDiagnosticPack Pack, byte[] Bytes)[] Prune(string preserve = null)
+        private (TuneInDiagnosticPack Pack, byte[] Bytes)[] Prune(TuneInDiagnosticStorage storage,
+            out int unreadable, bool saving, int incomingBytes, out bool hasStoredPacks)
         {
-            if (!StorageDirectoryExists()) return Array.Empty<(TuneInDiagnosticPack, byte[])>();
-            EnsureDirectory();
+            unreadable = 0;
             var now = clock();
-            var entries = Paths().Select(path =>
+            var readable = new System.Collections.Generic.List<(TuneInDiagnosticPack Pack, byte[] Bytes)>();
+            var opaque = new System.Collections.Generic.List<(long Bytes, bool SizeKnown)>();
+            var paths = Paths(storage);
+            hasStoredPacks = paths.Length != 0;
+            foreach (var name in paths)
             {
-                RejectReparse(path);
-                var size = new FileInfo(path).Length;
-                if (size > MaximumPackBytes) throw new InvalidDataException("A saved diagnostic pack exceeds its size limit. Delete saved packs to recover.");
-                var bytes = ReadBounded(path);
-                var pack = TuneInDiagnosticFormat.Deserialize<TuneInDiagnosticPack>(bytes);
-                Validate(pack);
-                if (pack.Id != Path.GetFileNameWithoutExtension(path)
-                    || !bytes.SequenceEqual(TuneInDiagnosticFormat.Serialize(pack)))
-                    throw new InvalidDataException("A saved diagnostic pack failed validation. Delete saved packs to recover.");
-                return (Pack: pack, Bytes: bytes);
-            }).OrderByDescending(e => e.Pack.Id == preserve).ThenByDescending(e => e.Pack.CapturedUtc)
-                .ThenBy(e => e.Pack.Id, StringComparer.Ordinal).ToArray();
-            var count = 0;
-            var total = 0;
-            var kept = new System.Collections.Generic.List<(TuneInDiagnosticPack Pack, byte[] Bytes)>();
-            foreach (var entry in entries)
-            {
-                if (entry.Pack.CapturedUtc > now.AddMinutes(5))
-                    throw new InvalidDataException("A saved diagnostic pack has an invalid timestamp.");
-                if (now - entry.Pack.CapturedUtc >= TimeSpan.FromDays(RetentionDays)
-                    || count >= MaximumPacks || total + entry.Bytes.Length > MaximumTotalBytes)
-                    File.Delete(FilePath(entry.Pack.Id));
+                if (TryReadPack(storage, name, out var entry, out var length, out var sizeKnown))
+                    readable.Add(entry);
                 else
                 {
-                    kept.Add(entry);
-                    count++;
-                    total += entry.Bytes.Length;
+                    unreadable++;
+                    opaque.Add((length, sizeKnown));
                 }
+            }
+
+            var kept = new System.Collections.Generic.List<(TuneInDiagnosticPack Pack, byte[] Bytes)>();
+            foreach (var entry in readable)
+            {
+                if (now - entry.Pack.CapturedUtc >= TimeSpan.FromDays(RetentionDays))
+                    storage.Delete(entry.Pack.Id + ".json");
+                else kept.Add(entry);
+            }
+
+            if (saving)
+            {
+                if (opaque.Any(e => !e.SizeKnown))
+                    throw new InvalidDataException("Storage limits cannot be verified because one or more saved entries could not be inspected. Use Delete all packs or remove the inaccessible entry before capturing.");
+                if (opaque.Any(e => e.Bytes > MaximumPackBytes))
+                    throw new InvalidDataException("An unreadable saved entry exceeds the per-pack size limit. Use Delete all packs or remove the oversized entry before capturing.");
+                var opaqueBytes = opaque.Sum(e => e.Bytes);
+                if (opaque.Count > MaximumPacks || opaqueBytes > MaximumTotalBytes)
+                    throw new InvalidDataException("Unreadable saved entries already exceed the diagnostic storage limits. Use Delete all packs or remove old entries before capturing.");
+                var count = opaque.Count + kept.Count + 1;
+                var total = opaqueBytes + kept.Sum(e => (long)e.Bytes.Length) + incomingBytes;
+                foreach (var entry in kept.OrderBy(e => e.Pack.CapturedUtc)
+                    .ThenBy(e => e.Pack.Id, StringComparer.Ordinal).ToArray())
+                {
+                    if (count <= MaximumPacks && total <= MaximumTotalBytes) break;
+                    storage.Delete(entry.Pack.Id + ".json");
+                    kept.Remove(entry);
+                    count--;
+                    total -= entry.Bytes.Length;
+                }
+                if (count > MaximumPacks || total > MaximumTotalBytes)
+                    throw new InvalidDataException("The diagnostic storage limits cannot be met without removing unreadable saved entries. Use Delete all packs or remove old entries before capturing.");
+            }
+            else if (opaque.Count == 0)
+            {
+                var count = 0;
+                long total = 0;
+                var withinQuota = new System.Collections.Generic.List<(TuneInDiagnosticPack Pack, byte[] Bytes)>();
+                foreach (var entry in kept.OrderByDescending(e => e.Pack.CapturedUtc)
+                    .ThenBy(e => e.Pack.Id, StringComparer.Ordinal))
+                {
+                    if (count >= MaximumPacks || total + entry.Bytes.Length > MaximumTotalBytes)
+                        storage.Delete(entry.Pack.Id + ".json");
+                    else
+                    {
+                        withinQuota.Add(entry);
+                        count++;
+                        total += entry.Bytes.Length;
+                    }
+                }
+                kept = withinQuota;
             }
             return kept.OrderByDescending(e => e.Pack.CapturedUtc).ToArray();
         }
 
-        private string[] Paths()
+        private static bool TryReadPack(TuneInDiagnosticStorage storage, string name,
+            out (TuneInDiagnosticPack Pack, byte[] Bytes) entry, out long length, out bool sizeKnown)
         {
-            var paths = Directory.EnumerateFiles(directory, "*.json", SearchOption.TopDirectoryOnly)
-                .Where(path => Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out _)).Take(65).ToArray();
+            entry = default;
+            length = 0;
+            sizeKnown = false;
+            try
+            {
+                var metadata = storage.Inspect(name);
+                length = metadata.Length;
+                sizeKnown = metadata.LengthKnown;
+                if (!metadata.IsRegular || !metadata.IsPrivate || !metadata.LengthKnown || metadata.Length > MaximumPackBytes)
+                    return false;
+                using (var stream = storage.OpenRead(name, metadata, out length))
+                {
+                    sizeKnown = true;
+                    if (length > MaximumPackBytes) return false;
+                    var bytes = ReadBounded(stream);
+                    if (bytes.Length != length) throw new InvalidDataException("The diagnostic pack changed while being read.");
+                    var pack = TuneInDiagnosticFormat.Deserialize<TuneInDiagnosticPack>(bytes);
+                    Validate(pack);
+                    if (pack.Id != Path.GetFileNameWithoutExtension(name)
+                        || !bytes.SequenceEqual(TuneInDiagnosticFormat.Serialize(pack)))
+                        return false;
+                    entry = (pack, bytes);
+                    return true;
+                }
+            }
+            catch (Exception error) when (error is IOException || error is InvalidDataException || error is UnauthorizedAccessException
+                || error is SecurityException || error is SerializationException || error is XmlException
+                || error is ArgumentException || error is FormatException)
+            {
+                return false;
+            }
+        }
+
+        private static string[] Paths(TuneInDiagnosticStorage storage)
+        {
+            var paths = storage.EnumerateNames(".json");
             if (paths.Length > 64) throw new InvalidDataException("Too many diagnostic files. Remove old diagnostic files before continuing.");
             return paths;
         }
 
-        private static byte[] ReadBounded(string path)
+        private static byte[] ReadBounded(Stream file)
         {
-            using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
             using (var output = new MemoryStream())
             {
                 var buffer = new byte[8192];
@@ -210,40 +285,19 @@ namespace MediaBrowser.Plugins.TuneIn
             }
         }
 
-        private void EnsureDirectory()
+        private TuneInDiagnosticStorage OpenStorage() => TuneInDiagnosticStorage.Open(directory);
+
+        private void CleanupTemporaryFiles(TuneInDiagnosticStorage storage)
         {
-            Directory.CreateDirectory(directory);
-            RejectReparse(directory);
-            Restrict(directory, true);
-            foreach (var temporary in Directory.EnumerateFiles(directory, "*.tmp", SearchOption.TopDirectoryOnly)
-                .Where(path => Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out _)).Take(65))
+            var temporary = storage.EnumerateNames(".tmp");
+            if (temporary.Length > 64)
+                throw new InvalidDataException("Too many interrupted diagnostic captures. Remove old temporary files before continuing.");
+            foreach (var name in temporary)
             {
-                RejectReparse(temporary);
-                File.Delete(temporary);
+                storage.Delete(name);
             }
-
         }
 
-        private bool StorageDirectoryExists()
-        {
-            if (File.Exists(directory)) throw new IOException("The diagnostic storage path is not a directory.");
-            return Directory.Exists(directory);
-        }
-
-        private static void RejectReparse(string path)
-        {
-            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
-                throw new InvalidDataException("Diagnostic storage cannot use symbolic links or reparse points.");
-        }
-
-        private static void Restrict(string path, bool folder)
-        {
-            // Windows inherits the Emby configuration directory's ACL; Unix also needs explicit owner-only modes.
-            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows) && chmod(path, folder ? 448u : 384u) != 0)
-                throw new IOException("Could not restrict diagnostic storage permissions.");
-        }
-
-        private string FilePath(string id) { ValidateId(id); return Path.Combine(directory, id + ".json"); }
         private static void ValidateId(string id)
         {
             if (id == null || !Guid.TryParseExact(id, "N", out var guid) || guid.ToString("N") != id)
@@ -281,6 +335,10 @@ namespace MediaBrowser.Plugins.TuneIn
                 || run.State != TuneInDiagnosticFormat.State(run.State)
                 || !new[] { "discovery", "import", "preparing_or_recovering", "finished" }.Contains(run.Phase)
                 || run.ErrorCode != TuneInDiagnosticFormat.Error(run.ErrorCode)
+                || run.EmbyHttpExceptionCount < 0
+                || run.EmbyHttpExceptionCount == 0 && (run.EmbyHttpIsTimedOut.HasValue || run.EmbyHttpStatusCode.HasValue)
+                || run.EmbyHttpExceptionCount > 0 && !run.EmbyHttpIsTimedOut.HasValue
+                || run.EmbyHttpStatusCode.HasValue && (run.EmbyHttpStatusCode < 100 || run.EmbyHttpStatusCode > 599)
                 || pack.Settings == null || pack.Counts == null || pack.Reasons == null || pack.Reasons.Length > 40
                 || pack.Examples == null || pack.Examples.Length > TuneInDiagnosticCollector.MaximumExamples
                 || !pack.PublicNavigationIncluded && pack.Examples.Length != 0)

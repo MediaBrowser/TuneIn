@@ -46,14 +46,30 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                     return Task.FromResult(Text(options.Url.Contains("c=pbrowse")
                         ? "<opml><body><outline key='topics'><outline type='audio' guide_id='t1' "
                           + "URL='https://opml.radiotime.com/Tune.ashx?id=t1&amp;sid=p1'/>"
-                          + "<outline type='audio' guide_id='t2' URL='https://opml.radiotime.com/Tune.ashx?id=t2&amp;sid=p1'/>"
+                          + "<outline type='audio' guide_id='t2' URL='https://opml.radiotime.com/Tune.ashx?id=t2&amp;sid=p1&amp;untrusted=value'/>"
                           + "</outline></body></opml>"
                         : Live));
                 });
             Assert.Equal(Live, Assert.Single(await fixture.Playback.ResolveStreamsAsync(id, CancellationToken.None)));
             Assert.Equal(2, requests.Count);
-            Assert.Contains("id=t2", requests[1]);
+            var query = HttpUtility.ParseQueryString(new Uri(requests[1]).Query);
+            Assert.Equal("t2", query["id"]);
+            Assert.Equal("p1", query["sid"]);
+            Assert.Null(query["untrusted"]);
             Assert.Contains(fixture.Warnings, warning => warning.Contains("observed provider list order"));
+        }
+
+        [Fact]
+        public async Task DirectPodcastEpisodeDoesNotAddShowId()
+        {
+            var fixture = new Fixture(Live, "podcast");
+            var snapshot = fixture.Directory.Snapshot();
+            var id = fixture.Directory.Register(snapshot,
+                new NavigationEntry { Category = "podcast", StationId = "t2" });
+            Assert.Equal(Live, Assert.Single(await fixture.Playback.ResolveStreamsAsync(id, CancellationToken.None)));
+            var query = HttpUtility.ParseQueryString(new Uri(Assert.Single(fixture.Requests).Url).Query);
+            Assert.Equal("t2", query["id"]);
+            Assert.Null(query["sid"]);
         }
 
         [Fact]

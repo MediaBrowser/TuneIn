@@ -521,9 +521,9 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                 Directory = new TuneInDirectory(() => Config, (_, _) => throw new InvalidOperationException());
                 var api = DispatchProxy.Create<ILibraryManager, LibraryProxy>();
                 Library = (LibraryProxy)api;
-                var channel = new Channel { InternalId = 1, Name = "TuneIn" };
+                var channel = new Channel { InternalId = 1, Name = "Radio Library" };
                 Library.Items.Add(1, channel);
-                Cleanup = new TuneInLibraryCleanup(api, () => channel, null);
+                Cleanup = new TuneInLibraryCleanup(api, () => TuneInLibraryIdentity.Find(api), null);
             }
 
             internal string SignedId(string category = "talk") =>
@@ -541,6 +541,7 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
 
         public class LibraryProxy : DispatchProxy
         {
+            private static readonly Guid ChannelId = new Guid("8222eaab-c887-4fc6-9bd3-6cd8f0d7b920");
             private readonly object gate = new object();
             internal readonly Dictionary<long, BaseItem> Items = new Dictionary<long, BaseItem>();
             internal readonly List<long> Removed = new List<long>();
@@ -551,8 +552,12 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             {
                 switch (method.Name)
                 {
+                    case nameof(ILibraryManager.GetNewItemId):
+                        Assert.Equal("Channel TuneIn", args[0]);
+                        Assert.Equal(typeof(Channel), args[1]);
+                        return ChannelId;
                     case nameof(ILibraryManager.GetItemById):
-                        if (args[0] is Guid) return Items.GetValueOrDefault(3);
+                        if (args[0] is Guid guid) return Items.GetValueOrDefault(guid == ChannelId ? 1 : 3);
                         lock (gate) return Items.TryGetValue((long)args[0], out var item) ? item : null;
                     case nameof(ILibraryManager.GetItemList):
                         var query = (InternalItemsQuery)args[0];

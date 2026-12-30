@@ -5,8 +5,10 @@ using MediaBrowser.Model.Services;
 using MediaBrowser.Plugins.TuneIn.Configuration;
 using Moq;
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Reflection;
 using System.Text;
 using System.Threading;
@@ -115,6 +117,48 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
         }
 
         [Fact]
+        public void EmbyHttpDiagnosticsAreStructuredPrivateAndResetForEachRun()
+        {
+            var collector = Collector();
+            var legacy = Store.Save(Pack(collector));
+            Assert.DoesNotContain("EmbyHttp", legacy.PreviewText);
+            collector.RecordEmbyHttpException(new IOException("private-wrapper",
+                new MediaBrowser.Model.Net.HttpException("private-url-and-credentials")
+                {
+                    IsTimedOut = true, StatusCode = HttpStatusCode.TooManyRequests
+                }));
+            var captured = Pack(collector);
+            Assert.Equal(1, captured.Refresh.EmbyHttpExceptionCount);
+            Assert.True(captured.Refresh.EmbyHttpIsTimedOut);
+            Assert.Equal(429, captured.Refresh.EmbyHttpStatusCode);
+            var saved = Store.Save(captured);
+            Assert.DoesNotContain("private-", saved.PreviewText);
+            Assert.Equal(legacy.PreviewText, Store.Read(legacy.Id).PreviewText);
+            Assert.Equal(saved.PreviewText, Store.Read(saved.Id).PreviewText);
+
+            collector.RecordEmbyHttpException(new MediaBrowser.Model.Net.HttpException("private")
+                { IsTimedOut = false, StatusCode = (HttpStatusCode)999 });
+            captured = Pack(collector);
+            Assert.Equal(2, captured.Refresh.EmbyHttpExceptionCount);
+            Assert.False(captured.Refresh.EmbyHttpIsTimedOut);
+            Assert.Null(captured.Refresh.EmbyHttpStatusCode);
+            collector.Begin(Configuration());
+            Assert.Equal(0, Pack(collector).Refresh.EmbyHttpExceptionCount);
+        }
+
+        [Fact]
+        public void DiagnosticStoreRejectsInconsistentEmbyHttpMetadata()
+        {
+            var pack = Pack();
+            pack.Refresh.EmbyHttpStatusCode = 429;
+            Assert.Throws<InvalidDataException>(() => Store.Save(pack));
+            pack.Refresh.EmbyHttpExceptionCount = 1;
+            pack.Refresh.EmbyHttpIsTimedOut = true;
+            pack.Refresh.EmbyHttpStatusCode = 999;
+            Assert.Throws<InvalidDataException>(() => Store.Save(pack));
+        }
+
+        [Fact]
         public void CaptureIsBoundedDeduplicatedAndDoesNotMutateTheRunningCollector()
         {
             var collector = Collector();
@@ -144,6 +188,387 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             Assert.Empty(Store.List());
             Assert.Empty(Directory.GetFiles(root));
             Assert.Throws<InvalidOperationException>(() => Store.Read(saved.Id));
+        }
+
+        [Fact]
+        public void FutureDatedValidPacksRemainReviewableAndIndividuallyDeletable()
+        {
+            var saved = Store.Save(Pack());
+            var pack = TuneInDiagnosticFormat.Deserialize<TuneInDiagnosticPack>(Encoding.UTF8.GetBytes(saved.PreviewText));
+            pack.CapturedUtc = now.AddDays(30);
+            var bytes = TuneInDiagnosticFormat.Serialize(pack);
+            File.WriteAllBytes(Path.Combine(root, saved.Id + ".json"), bytes);
+
+            var listed = Assert.Single(Store.List());
+            Assert.Equal(pack.CapturedUtc, listed.CapturedUtc);
+            var preview = Store.Read(saved.Id);
+            Assert.Equal(TuneInDiagnosticFormat.Revision(bytes), preview.Revision);
+            Store.Delete(saved.Id, preview.Revision, false);
+            Assert.Empty(Store.List());
+        }
+
+        [Fact]
+        public void NewCapturesRejectTimestampsBeyondFiveMinutesInTheFuture()
+        {
+            var boundary = Pack();
+            boundary.CapturedUtc = now.AddMinutes(5);
+            var saved = Store.Save(boundary);
+            var tooFar = Pack();
+            tooFar.CapturedUtc = now.AddMinutes(5).AddTicks(1);
+
+            Assert.Throws<InvalidDataException>(() => Store.Save(tooFar));
+            Assert.Equal(saved.Id, Assert.Single(Store.List()).Id);
+        }
+
+        [Fact]
+        public void ClockRollbackWarnsWithoutHidingOrPreventingDeletionOfValidPacks()
+        {
+            var saved = Store.Save(Pack());
+            now = now.AddDays(-1);
+            using var refresh = EmptyRefresh();
+            var service = Service(refresh);
+
+            var status = Assert.IsType<TuneInDiagnosticsStatus>(service.Get(new GetTuneInDiagnostics()));
+            Assert.Equal(saved.Id, Assert.Single(status.Packs).Id);
+            Assert.Equal(1, status.FutureDatedPacks);
+            Assert.Equal(0, status.UnreadablePacks);
+            var preview = Store.Read(saved.Id);
+            Assert.Equal(saved.Revision, preview.Revision);
+            Store.Delete(saved.Id, preview.Revision, false);
+
+            status = Assert.IsType<TuneInDiagnosticsStatus>(service.Get(new GetTuneInDiagnostics()));
+            Assert.Empty(status.Packs);
+            Assert.Equal(0, status.FutureDatedPacks);
+        }
+
+        [Fact]
+        public void FutureDatedPacksShareQuotaAndEvictByCaptureTime()
+        {
+            var saved = new List<TuneInDiagnosticPreview>();
+            for (var index = 0; index < TuneInDiagnosticStore.MaximumPacks; index++)
+            {
+                saved.Add(Store.Save(Pack()));
+                now = now.AddSeconds(1);
+            }
+            now = now.AddDays(-1);
+            var incoming = Store.Save(Pack());
+
+            var packs = Store.List(out var unreadable);
+            Assert.Equal(0, unreadable);
+            Assert.Equal(TuneInDiagnosticStore.MaximumPacks, packs.Length);
+            Assert.True(packs.Sum(pack => (long)pack.Bytes) <= TuneInDiagnosticStore.MaximumTotalBytes);
+            Assert.DoesNotContain(packs, pack => pack.Id == saved[0].Id);
+            Assert.All(saved.Skip(1), item => Assert.Contains(packs, pack => pack.Id == item.Id));
+            Assert.Contains(packs, pack => pack.Id == incoming.Id);
+            Assert.All(packs, pack => Assert.InRange(pack.Bytes, 1, TuneInDiagnosticStore.MaximumPackBytes));
+        }
+
+        [Fact]
+        public void FutureDatedPacksCountTowardTotalBytesDuringCapture()
+        {
+            var future = Store.Save(Pack());
+            now = now.AddDays(-1);
+            var incoming = Pack();
+            var incomingBytes = TuneInDiagnosticFormat.Serialize(incoming).Length;
+            var remaining = TuneInDiagnosticStore.MaximumTotalBytes - future.Bytes - incomingBytes + 1;
+            long opaqueBytes = 0;
+            for (var index = 0; index < 4; index++)
+            {
+                var size = Math.Min(remaining, TuneInDiagnosticStore.MaximumPackBytes);
+                var path = Path.Combine(root, Guid.NewGuid().ToString("N") + ".json");
+                using (var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write))
+                    file.SetLength(size);
+                remaining -= size;
+                opaqueBytes += size;
+            }
+            Assert.Equal(0, remaining);
+            Assert.True(opaqueBytes + future.Bytes + incomingBytes > TuneInDiagnosticStore.MaximumTotalBytes);
+
+            var saved = Store.Save(incoming);
+            var packs = Store.List(out var unreadable);
+            Assert.Equal(4, unreadable);
+            Assert.Equal(saved.Id, Assert.Single(packs).Id);
+            Assert.True(opaqueBytes + saved.Bytes <= TuneInDiagnosticStore.MaximumTotalBytes);
+            Assert.DoesNotContain(packs, pack => pack.Id == future.Id);
+        }
+
+        [Fact]
+        public void TotalByteQuotaRejectsCaptureEvenWhenPackCountWouldFit()
+        {
+            Store.List();
+            var paths = new List<string>();
+            for (var index = 0; index < 4; index++)
+            {
+                var path = Path.Combine(root, Guid.NewGuid().ToString("N") + ".json");
+                using (var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write))
+                    file.SetLength(TuneInDiagnosticStore.MaximumPackBytes);
+                paths.Add(path);
+            }
+            Assert.Equal(TuneInDiagnosticStore.MaximumTotalBytes, paths.Sum(path => new FileInfo(path).Length));
+            Assert.True(paths.Count + 1 <= TuneInDiagnosticStore.MaximumPacks);
+
+            var error = Assert.Throws<InvalidDataException>(() => Store.Save(Pack()));
+            Assert.Contains("storage limits cannot be met", error.Message);
+            Assert.All(paths, path => Assert.Equal(TuneInDiagnosticStore.MaximumPackBytes, new FileInfo(path).Length));
+            Assert.Empty(Directory.GetFiles(root, "*.tmp"));
+            Assert.Empty(Store.List(out var unreadable));
+            Assert.Equal(4, unreadable);
+        }
+
+        [Fact]
+        public void WindowsSharingViolationIsIsolatedAndOtherPacksRemainAvailable()
+        {
+            if (!OperatingSystem.IsWindows()) return;
+            var accessible = Store.Save(Pack());
+            var blocked = Store.Save(Pack());
+            var path = Path.Combine(root, blocked.Id + ".json");
+            using (var held = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                using var refresh = EmptyRefresh();
+                var status = Assert.IsType<TuneInDiagnosticsStatus>(Service(refresh).Get(new GetTuneInDiagnostics()));
+                Assert.Null(status.StorageError);
+                Assert.Equal(1, status.UnreadablePacks);
+                Assert.Equal(accessible.Id, Assert.Single(status.Packs).Id);
+                Assert.Equal(accessible.Revision, Store.Read(accessible.Id).Revision);
+                var saved = Store.Save(Pack());
+                Assert.Equal(2, Store.List(out var unreadable).Length);
+                Assert.Equal(1, unreadable);
+                Assert.Equal(saved.Revision, Store.Read(saved.Id).Revision);
+            }
+            Assert.Equal(3, Store.List(out var restoredUnreadable).Length);
+            Assert.Equal(0, restoredUnreadable);
+        }
+
+        [Fact]
+        public void LinuxDeniedReadIsIsolatedAndOtherPacksRemainAvailable()
+        {
+            if (!OperatingSystem.IsLinux() || Environment.UserName == "root") return;
+            var accessible = Store.Save(Pack());
+            var blocked = Store.Save(Pack());
+            var path = Path.Combine(root, blocked.Id + ".json");
+            var originalMode = File.GetUnixFileMode(path);
+            File.SetUnixFileMode(path, UnixFileMode.UserWrite);
+            try
+            {
+                Assert.Throws<UnauthorizedAccessException>(() => File.ReadAllBytes(path));
+                using var refresh = EmptyRefresh();
+                var status = Assert.IsType<TuneInDiagnosticsStatus>(Service(refresh).Get(new GetTuneInDiagnostics()));
+                Assert.Null(status.StorageError);
+                Assert.Equal(1, status.UnreadablePacks);
+                Assert.Equal(accessible.Id, Assert.Single(status.Packs).Id);
+                Assert.Equal(accessible.Revision, Store.Read(accessible.Id).Revision);
+                var saved = Store.Save(Pack());
+                Assert.Equal(2, Store.List(out var unreadable).Length);
+                Assert.Equal(1, unreadable);
+                Assert.NotNull(Store.Read(saved.Id));
+                Assert.Equal(UnixFileMode.UserWrite, File.GetUnixFileMode(path));
+            }
+            finally { File.SetUnixFileMode(path, originalMode); }
+            Assert.Equal(3, Store.List(out var restoredUnreadable).Length);
+            Assert.Equal(0, restoredUnreadable);
+        }
+
+        [Fact]
+        public void LinkedEntriesAreSkippedAndCountTowardCaptureQuotasWithoutFollowingTheirTargets()
+        {
+            if (!OperatingSystem.IsLinux()) return;
+            var external = Path.Combine(Path.GetTempPath(), "tunein-diagnostic-external-" + Guid.NewGuid().ToString("N") + ".json");
+            var linkName = Guid.NewGuid().ToString("N");
+            var link = Path.Combine(root, linkName + ".json");
+            File.WriteAllText(external, "external-private-data");
+            try
+            {
+                Store.List();
+                File.CreateSymbolicLink(link, external);
+                var saved = new List<TuneInDiagnosticPreview>();
+                for (var index = 0; index < TuneInDiagnosticStore.MaximumPacks; index++)
+                    saved.Add(Store.Save(Pack()));
+
+                var listed = Store.List(out var unreadable, out var hasStoredPacks);
+                Assert.Equal(1, unreadable);
+                Assert.True(hasStoredPacks);
+                Assert.Equal(TuneInDiagnosticStore.MaximumPacks - 1, listed.Length);
+                Assert.Contains(listed, item => item.Id == saved[saved.Count - 1].Id);
+                Assert.Equal("external-private-data", File.ReadAllText(external));
+
+                Store.Delete(null, null, true);
+                Assert.False(File.Exists(link));
+                Assert.Equal("external-private-data", File.ReadAllText(external));
+            }
+            finally
+            {
+                if (File.Exists(link)) File.Delete(link);
+                if (File.Exists(external)) File.Delete(external);
+            }
+        }
+
+        [Fact]
+        public void UnreadableEntriesWithKnownSizesReservePackSlotsWhenCapturing()
+        {
+            Store.List();
+            var old = Store.Save(Pack());
+            for (var index = 0; index < TuneInDiagnosticStore.MaximumPacks - 1; index++)
+                File.WriteAllText(Path.Combine(root, Guid.NewGuid().ToString("N") + ".json"), "{\"legacy\":" + index + "}");
+
+            var saved = Store.Save(Pack());
+            var listed = Store.List(out var unreadable, out var hasStoredPacks);
+            Assert.Equal(4, unreadable);
+            Assert.True(hasStoredPacks);
+            Assert.Equal(saved.Id, Assert.Single(listed).Id);
+            Assert.DoesNotContain(listed, item => item.Id == old.Id);
+        }
+
+        [Fact]
+        public void LinuxStorageUsesPrivateCreateModesAndDoesNotChangeExistingDirectoryModes()
+        {
+            if (!OperatingSystem.IsLinux()) return;
+            Store.List();
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, File.GetUnixFileMode(root));
+            var saved = Store.Save(Pack());
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite,
+                File.GetUnixFileMode(Path.Combine(root, saved.Id + ".json")));
+
+            var existing = root + "-existing";
+            Directory.CreateDirectory(existing);
+            var originalMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                | UnixFileMode.GroupRead | UnixFileMode.GroupExecute;
+            File.SetUnixFileMode(existing, originalMode);
+            try
+            {
+                Assert.Throws<IOException>(() => new TuneInDiagnosticStore(existing, () => now).List());
+                Assert.Equal(originalMode, File.GetUnixFileMode(existing));
+            }
+            finally { Directory.Delete(existing, true); }
+        }
+
+        [Theory]
+        [InlineData(0xef53u)]
+        [InlineData(0x58465342u)]
+        [InlineData(0x9123683eu)]
+        [InlineData(0x01021994u)]
+        public void LinuxStorageAllowsVerifiedLocalFilesystemTypes(uint type)
+        {
+            TuneInDiagnosticStorage.VerifyLinuxFileSystemType(type);
+        }
+
+        [Theory]
+        [InlineData(0xff534d42u)]
+        [InlineData(0xfe534d42u)]
+        [InlineData(0x6969u)]
+        [InlineData(0x65735546u)]
+        [InlineData(0x794c7630u)]
+        [InlineData(0x01021997u)]
+        [InlineData(0u)]
+        public void LinuxStorageRejectsNetworkOverlayFuseAndUnknownFilesystemTypes(uint type)
+        {
+            var error = Assert.Throws<IOException>(() => TuneInDiagnosticStorage.VerifyLinuxFileSystemType(type));
+            Assert.Contains("storage directory and files", error.Message);
+            if (type != 0x794c7630)
+                Assert.Throws<IOException>(() => TuneInDiagnosticStorage.VerifyLinuxFileSystemType(type, true));
+        }
+
+        [Fact]
+        public void LinuxOverlayIsAcceptedOnlyForAncestors()
+        {
+            TuneInDiagnosticStorage.VerifyLinuxFileSystemType(0x794c7630, true);
+            Assert.Throws<IOException>(() => TuneInDiagnosticStorage.VerifyLinuxFileSystemType(0x794c7630));
+        }
+
+        [Fact]
+        public void LinuxStorageFailsClosedForUnverifiableOrUnsupportedFilesystemHandles()
+        {
+            if (!OperatingSystem.IsLinux()) return;
+            using (var invalid = new Microsoft.Win32.SafeHandles.SafeFileHandle(new IntPtr(-1), false))
+                Assert.Throws<IOException>(() => TuneInDiagnosticStorage.VerifyLinuxFileSystem(invalid));
+            var originalMode = File.GetUnixFileMode("/proc");
+            var error = Assert.Throws<IOException>(() => TuneInDiagnosticStorage.Open("/proc/self"));
+            Assert.Contains("storage directory and files", error.Message);
+            Assert.Equal(originalMode, File.GetUnixFileMode("/proc"));
+        }
+
+        [Fact]
+        public void LinuxEnumerationUsesOpenedDirectoryAfterPathReplacement()
+        {
+            if (!OperatingSystem.IsLinux()) return;
+            var saved = Store.Save(Pack());
+            var temporary = Guid.NewGuid().ToString("N") + ".tmp";
+            File.WriteAllText(Path.Combine(root, temporary), "old");
+            var moved = root + "-moved";
+            try
+            {
+                using (var storage = TuneInDiagnosticStorage.Open(root))
+                {
+                    Directory.Move(root, moved);
+                    Directory.CreateDirectory(root);
+                    var replacement = Guid.NewGuid().ToString("N") + ".tmp";
+                    File.WriteAllText(Path.Combine(root, replacement), "replacement");
+
+                    Assert.Equal(saved.Id + ".json", Assert.Single(storage.EnumerateNames(".json")));
+                    Assert.Equal(temporary, Assert.Single(storage.EnumerateNames(".tmp")));
+                    storage.Delete(temporary);
+                    Assert.True(File.Exists(Path.Combine(root, replacement)));
+                    Assert.False(File.Exists(Path.Combine(moved, temporary)));
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(moved)) Directory.Delete(moved, true);
+            }
+        }
+
+        [Theory]
+        [InlineData(".json", "Too many diagnostic files")]
+        [InlineData(".tmp", "Too many interrupted diagnostic captures")]
+        public void DiagnosticEnumerationPreservesFileCountBounds(string extension, string message)
+        {
+            Store.List();
+            for (var index = 0; index < 65; index++)
+                File.WriteAllText(Path.Combine(root, Guid.NewGuid().ToString("N") + extension), "test");
+
+            var error = Assert.Throws<InvalidDataException>(() => Store.List());
+            Assert.Contains(message, error.Message);
+        }
+
+        [Fact]
+        public void LinuxContainerMountFixtureEnforcesStorageAndEntryFilesystemPolicy()
+        {
+            if (!OperatingSystem.IsLinux()) return;
+            var fixture = Environment.GetEnvironmentVariable("TUNEIN_DIAGNOSTIC_MOUNT_TEST_ROOT");
+            if (string.IsNullOrEmpty(fixture)) return;
+            var overlay = Path.Combine(fixture, "overlay");
+            var bind = Path.Combine(fixture, "bind");
+            var nested = Path.Combine(fixture, "nested");
+            var overlayMode = File.GetUnixFileMode(overlay);
+            var bindMode = File.GetUnixFileMode(bind);
+            var nestedDirectory = Path.Combine(nested, "diagnostics");
+            var nestedMode = File.GetUnixFileMode(nestedDirectory);
+            var mountedEntry = Path.Combine(nestedDirectory, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json");
+            var mountedMode = File.GetUnixFileMode(mountedEntry);
+            var directory = Path.Combine(bind, "diagnostics-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var store = new TuneInDiagnosticStore(directory, () => now);
+                var saved = store.Save(Pack());
+                Assert.Equal(saved.Revision, Assert.Single(store.List()).Revision);
+                Assert.Equal(saved.Revision, store.Read(saved.Id).Revision);
+                store.Delete(saved.Id, saved.Revision, false);
+                Assert.Empty(store.List());
+                Assert.Throws<IOException>(() => TuneInDiagnosticStorage.Open(overlay));
+
+                var nestedStore = new TuneInDiagnosticStore(nestedDirectory, () => now);
+                Assert.Empty(nestedStore.List(out var unreadable));
+                Assert.Equal(1, unreadable);
+                var error = Assert.Throws<InvalidDataException>(() => nestedStore.Save(Pack()));
+                Assert.Contains("could not be inspected", error.Message);
+                Assert.Equal(overlayMode, File.GetUnixFileMode(overlay));
+                Assert.Equal(bindMode, File.GetUnixFileMode(bind));
+                Assert.Equal(nestedMode, File.GetUnixFileMode(nestedDirectory));
+                Assert.Equal(mountedMode, File.GetUnixFileMode(mountedEntry));
+            }
+            finally
+            {
+                if (Directory.Exists(directory)) Directory.Delete(directory, true);
+            }
         }
 
         [Fact]
@@ -187,27 +612,105 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             using var refresh = EmptyRefresh();
             var service = Service(refresh);
             var status = Assert.IsType<TuneInDiagnosticsStatus>(service.Get(new GetTuneInDiagnostics()));
-            Assert.NotNull(status.StorageError);
+            Assert.Null(status.StorageError);
             Assert.True(status.HasStoredPacks);
             Assert.Empty(status.Packs);
-            Assert.DoesNotContain("private-secret", status.StorageError);
+            Assert.Equal(1, status.UnreadablePacks);
+            Assert.True(File.Exists(path));
             Assert.Throws<InvalidOperationException>(() => service.Get(new GetTuneInDiagnosticPack { Id = saved.Id }));
             var cleared = Assert.IsType<TuneInDiagnosticsStatus>(service.Post(new DeleteTuneInDiagnosticPacks { All = true }));
             Assert.False(cleared.HasStoredPacks);
             Assert.Null(cleared.StorageError);
+            Assert.Equal(0, cleared.UnreadablePacks);
+        }
+
+        [Fact]
+        public void LegacyOrCorruptPacksAreSkippedWithoutDeletionAndCaptureStillWorks()
+        {
+            var valid = Store.Save(Pack());
+            var legacy = Path.Combine(root, Guid.NewGuid().ToString("N") + ".json");
+            File.WriteAllText(legacy, "{\"SchemaVersion\":0,\"Format\":\"older-plugin\"}");
+            var truncated = Path.Combine(root, Guid.NewGuid().ToString("N") + ".json");
+            File.WriteAllText(truncated, "{\"Id\":");
+            var listed = Store.List(out var unreadable);
+            Assert.Equal(valid.Revision, Assert.Single(listed).Revision);
+            Assert.Equal(2, unreadable);
+            using var refresh = EmptyRefresh();
+            var service = Service(refresh);
+            var status = Assert.IsType<TuneInDiagnosticsStatus>(service.Get(new GetTuneInDiagnostics()));
+            Assert.Null(status.StorageError);
+            Assert.Equal(2, status.UnreadablePacks);
+            Assert.Single(status.Packs);
+            Store.Save(Pack());
+            Assert.True(File.Exists(legacy));
+            Assert.True(File.Exists(truncated));
+        }
+
+        [Fact]
+        public void DeserializablePacksWithInvalidFieldsAreIsolatedFromValidPacks()
+        {
+            var valid = Store.Save(Pack());
+            var invalid = Store.Save(Pack());
+            var path = Path.Combine(root, invalid.Id + ".json");
+            var invalidPack = TuneInDiagnosticFormat.Deserialize<TuneInDiagnosticPack>(Encoding.UTF8.GetBytes(invalid.PreviewText));
+            invalidPack.SchemaVersion = 0;
+            File.WriteAllBytes(path, TuneInDiagnosticFormat.Serialize(invalidPack));
+
+            using var refresh = EmptyRefresh();
+            var status = Assert.IsType<TuneInDiagnosticsStatus>(Service(refresh).Get(new GetTuneInDiagnostics()));
+            Assert.Null(status.StorageError);
+            Assert.Equal(1, status.UnreadablePacks);
+            Assert.Equal(valid.Id, Assert.Single(status.Packs).Id);
+            Assert.Equal(valid.Revision, Store.Read(valid.Id).Revision);
+            Assert.True(File.Exists(path));
+            var saved = Store.Save(Pack());
+            Assert.Equal(saved.Revision, Store.Read(saved.Id).Revision);
+            Assert.True(File.Exists(path));
+        }
+
+        [Fact]
+        public void RepositorySaveChangesOnlyTheDestinationAndRejectsUrls()
+        {
+            using var refresh = EmptyRefresh();
+            string repository = null;
+            var saves = new List<(string Value, string Expected)>();
+            var service = new TuneInDiagnosticsService(refresh, Store, () => repository, "4.10.2.0", clock: () => now,
+                saveRepository: (value, expected) => { saves.Add((value, expected)); repository = value; })
+                { Request = Mock.Of<IRequest>() };
+            var status = Assert.IsType<TuneInDiagnosticsStatus>(service.Post(new SaveTuneInDiagnosticRepository
+                { Repository = "oconnoradv/EmbyTuneIn", ExpectedRepository = "" }));
+            Assert.Equal("oconnoradv/EmbyTuneIn", status.Repository);
+            Assert.Equal("oconnoradv/EmbyTuneIn", status.SavedRepository);
+            repository = "https://private-host/report";
+            var invalid = Assert.IsType<TuneInDiagnosticsStatus>(service.Get(new GetTuneInDiagnostics()));
+            Assert.Null(invalid.Repository);
+            Assert.Equal("https://private-host/report", invalid.SavedRepository);
+            repository = "oconnoradv/EmbyTuneIn";
+            service.Post(new SaveTuneInDiagnosticRepository { Repository = "", ExpectedRepository = "oconnoradv/EmbyTuneIn" });
+            Assert.Equal(new[] { ("oconnoradv/EmbyTuneIn", (string)null), ((string)null, "oconnoradv/EmbyTuneIn") }, saves);
+            var error = Assert.Throws<InvalidOperationException>(() => service.Post(new SaveTuneInDiagnosticRepository
+                { Repository = "https://github.com/owner/repo" }));
+            Assert.Contains("not a URL", error.Message);
+            Assert.Equal(2, saves.Count);
+            Assert.Equal("Admin", typeof(SaveTuneInDiagnosticRepository).GetCustomAttribute<AuthenticatedAttribute>().Roles);
+            var anonymous = new TuneInDiagnosticsService(refresh, Store, () => null, "4.10.2.0",
+                saveRepository: (value, expected) => saves.Add((value, expected)));
+            Assert.Throws<UnauthorizedAccessException>(() => anonymous.Post(new SaveTuneInDiagnosticRepository { Repository = "owner/repo" }));
+            Assert.Equal(2, saves.Count);
         }
 
         [Fact]
         public void OversizedFilesAreRejectedAndInterruptedTemporaryFilesAreRemoved()
         {
-            Directory.CreateDirectory(root);
+            Store.List();
             var id = Guid.NewGuid().ToString("N");
             var temporary = Path.Combine(root, id + ".tmp");
             File.WriteAllText(temporary, "redacted interrupted snapshot");
             Assert.Empty(Store.List());
             Assert.False(File.Exists(temporary));
             File.WriteAllBytes(Path.Combine(root, id + ".json"), new byte[TuneInDiagnosticStore.MaximumPackBytes + 1]);
-            Assert.Throws<InvalidDataException>(() => Store.List());
+            Assert.Empty(Store.List(out var unreadable));
+            Assert.Equal(1, unreadable);
             Store.Delete(null, null, true);
             Assert.Empty(Store.List());
         }
@@ -224,6 +727,22 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             Assert.Equal(saved.Revision, Assert.Single(Store.List()).Revision);
         }
 
+        [Fact]
+        public void DirectoryWideStorageFailureIsReportedWithoutClaimingTheStoreIsEmpty()
+        {
+            Store.List();
+            var blocked = Path.Combine(root, "blocked");
+            File.WriteAllText(blocked, "not a directory");
+            using var refresh = EmptyRefresh();
+            var service = new TuneInDiagnosticsService(refresh, new TuneInDiagnosticStore(blocked, () => now),
+                () => null, "4.10.2.0") { Request = Mock.Of<IRequest>() };
+
+            var status = Assert.IsType<TuneInDiagnosticsStatus>(service.Get(new GetTuneInDiagnostics()));
+            Assert.NotNull(status.StorageError);
+            Assert.Contains("private storage could not be verified", status.StorageError);
+            Assert.Null(status.HasStoredPacks);
+        }
+
         [Theory]
         [InlineData("https://github.com/owner/repo")]
         [InlineData("owner/repo?token=private")]
@@ -232,9 +751,23 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
         [InlineData("owner/repo.git")]
         [InlineData(" owner/repo ")]
         [InlineData("owner\n/repo")]
-        public void HiddenDestinationAcceptsOnlyAnExplicitGitHubRepositoryName(string value)
+        public void DestinationRejectsInvalidGitHubRepositoryNames(string value)
         {
             Assert.Throws<ArgumentException>(() => TuneInDiagnosticFormat.Repository(value));
+        }
+
+        [Theory]
+        [InlineData("MediaBrowser/TuneIn")]
+        [InlineData("oconnoradv/EmbyTuneIn")]
+        [InlineData("other-owner/custom.repo")]
+        public void DestinationCreatesGitHubDraftForConfiguredRepository(string repository)
+        {
+            var saved = Store.Save(Pack());
+            using var refresh = EmptyRefresh();
+            var service = Service(refresh, () => repository);
+            var preview = Assert.IsType<TuneInDiagnosticPreview>(service.Get(new GetTuneInDiagnosticPack { Id = saved.Id }));
+            Assert.Equal(repository, preview.Repository);
+            Assert.StartsWith("https://github.com/" + repository + "/issues/new?", preview.DraftUrl);
         }
 
         [Fact]
@@ -325,7 +858,7 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             });
             var channel = new TuneInChannel(directory);
             var statePath = Path.Combine(root, "refresh.xml");
-            Directory.CreateDirectory(root);
+            Store.List();
             using var refresh = new TuneInRefresh(directory, new TuneInRefreshStore(statePath), () => channel,
                 (c, folder, session, strict, token) => c.GetRefreshChannelItems(folder, session, strict, token),
                 (_, staged, __, token) =>

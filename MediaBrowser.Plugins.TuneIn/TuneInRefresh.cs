@@ -107,7 +107,7 @@ namespace MediaBrowser.Plugins.TuneIn
     {
         internal static readonly string Display = Describe(typeof(PluginBuild).Assembly);
 
-        // Every RC shares assembly version 1.2.8.0, so append the source commit to tell builds apart.
+        // Include the source commit to distinguish builds that share an assembly version.
         internal static string Describe(System.Reflection.Assembly assembly)
         {
             var version = "v" + assembly.GetName().Version;
@@ -125,6 +125,7 @@ namespace MediaBrowser.Plugins.TuneIn
         public string Category { get; set; }
         public string Name { get; set; }
         public string State { get; set; }
+        public DateTime? LastRefreshUtc { get; set; }
         public string LimitReason { get; set; }
         public TuneInStationCounts StationCounts { get; set; }
         public string StoredLibraryVerification { get; set; }
@@ -185,6 +186,7 @@ namespace MediaBrowser.Plugins.TuneIn
         private bool scheduleWaitingForRecovery;
         private readonly Dictionary<string, string> categoryStates = new Dictionary<string, string>(StringComparer.Ordinal);
         private readonly Dictionary<string, TuneInStationCounts> categoryCounts = new Dictionary<string, TuneInStationCounts>(StringComparer.Ordinal);
+        private readonly Dictionary<string, DateTime?> categoryLastRefreshDates = new Dictionary<string, DateTime?>(StringComparer.Ordinal);
         private readonly Dictionary<string, string> storedLibraryVerification = new Dictionary<string, string>(StringComparer.Ordinal);
         private readonly Dictionary<string, string> categoryLimitReasons = new Dictionary<string, string>(StringComparer.Ordinal);
         private string categoryStateKey;
@@ -332,6 +334,7 @@ namespace MediaBrowser.Plugins.TuneIn
                     Name = TuneInBrowsing.CategoryName(category),
                     State = copy.Busy && copy.State == "Running" && copy.Category == category ? copy.Phase :
                         categoryStates.TryGetValue(category, out var state) ? state : "No recorded refresh",
+                    LastRefreshUtc = categoryLastRefreshDates.TryGetValue(category, out var lastRefreshUtc) ? lastRefreshUtc : null,
                     LimitReason = categoryStates.TryGetValue(category, out var limitedState) && limitedState.StartsWith("Limited", StringComparison.Ordinal)
                         && categoryLimitReasons.TryGetValue(category, out var reason) ? reason : null,
                     StationCounts = categoryCounts.TryGetValue(category, out var counts) ? CountsForStatus(category, counts) : null,
@@ -451,6 +454,7 @@ namespace MediaBrowser.Plugins.TuneIn
                     catch (Exception error)
                     {
                         logger?.Error("TuneIn refresh recovery state could not be updated ({0}).", error.GetType().Name);
+                        diagnostics.RecordEmbyHttpException(error);
                         lock (gate)
                         {
                             status.State = "Error";
@@ -469,6 +473,7 @@ namespace MediaBrowser.Plugins.TuneIn
         private void RecordWorkerFailure(Exception error)
         {
             logger?.Error("TuneIn refresh worker could not finish ({0}).", error.GetType().Name);
+            diagnostics.RecordEmbyHttpException(error);
             lock (gate)
             {
                 status.State = "Error";
@@ -819,7 +824,15 @@ namespace MediaBrowser.Plugins.TuneIn
                 statusConfiguration = current;
                 pendingImport = null;
                 store.ClearRecovery();
-                if (current.Key == previous.Key) return;
+                if (current.Key == previous.Key)
+                {
+                    if (current.Value.IncludeMusicSubgenres != previous.Value.IncludeMusicSubgenres)
+                    {
+                        categoryStateKey = null;
+                        LoadCategoryStates(current);
+                    }
+                    return;
+                }
                 if (checkpoint?.ConfigurationKey == previous.Key)
                 {
                     var retained = checkpoint.Categories.Where(category => current.Enabled(category.Category)
@@ -1051,6 +1064,7 @@ namespace MediaBrowser.Plugins.TuneIn
             if (categoryStateKey == snapshot.Key) return;
             categoryStates.Clear();
             categoryCounts.Clear();
+            categoryLastRefreshDates.Clear();
             categoryLimitReasons.Clear();
             hasCompleteBaseline = false;
             hasSuccessfulCategoryRefresh = false;
@@ -1069,9 +1083,12 @@ namespace MediaBrowser.Plugins.TuneIn
                 {
                     categoryStates[category.Category] = category.DiscoveryPartial ? "Partial (applied)"
                         : category.DiscoveryLimitReason != null ? "Limited (imported)" : "Imported";
+                    if (category.Category == "music" && MusicSubgenresNeedRefresh(snapshot, category))
+                        categoryStates[category.Category] = "Needs refresh (music subgenre setting changed)";
                     categoryLimitReasons[category.Category] = category.DiscoveryLimitReason;
                     if (category.StationCounts != null)
                         categoryCounts[category.Category] = category.StationCounts.Copy();
+                    categoryLastRefreshDates[category.Category] = category.LastRefreshUtc;
                 }
                 foreach (var category in checkpoint.CleanedCategories.Where(snapshot.Enabled))
                 {
@@ -1089,6 +1106,9 @@ namespace MediaBrowser.Plugins.TuneIn
         private static bool HasCompleteBaseline(TuneInRefreshCheckpoint checkpoint) =>
             checkpoint != null && (checkpoint.CompleteBaseline
                 ?? (checkpoint.ChannelImportVersion == ChannelImportVersion && checkpoint.Categories.Count > 0));
+
+        private static bool MusicSubgenresNeedRefresh(ConfigurationSnapshot snapshot, TuneInCategorySnapshot category) =>
+            (category.MusicSubgenres ?? false) != snapshot.Value.IncludeMusicSubgenres;
 
         private TuneInStationCounts CountsForStatus(string category, TuneInStationCounts counts)
         {
@@ -1210,6 +1230,7 @@ namespace MediaBrowser.Plugins.TuneIn
         private async Task<RetryOutcome> ExecuteAsync(ConfigurationSnapshot snapshot, string requestedCategory, CancellationToken serverToken,
             TuneInRefreshTimings timings)
         {
+            TuneInResponseDiagnostics.Clear();
             TuneInCatalogueSession session = null;
             TuneInRefreshCheckpoint checkpoint = null;
             string currentCategory = null;
@@ -1280,6 +1301,17 @@ namespace MediaBrowser.Plugins.TuneIn
                     if (snapshot.Value.MaximumConsecutiveRateLimitRetries < 0 || snapshot.Value.MaximumConsecutiveRateLimitRetries > 10)
                     {
                         Update(() => status.Phase = "Correct consecutive HTTP 429 retries to a value from 0 to 10 before refreshing");
+                        throw new InvalidOperationException(status.Phase);
+                    }
+                    if (snapshot.Value.MaximumSimultaneousCatalogRequests < PluginConfiguration.MinSimultaneousCatalogRequests
+                        || snapshot.Value.MaximumSimultaneousCatalogRequests > PluginConfiguration.MaxSimultaneousCatalogRequests)
+                    {
+                        Update(() => status.Phase = "Correct maximum simultaneous catalog requests to a value from 1 to 4 before refreshing");
+                        throw new InvalidOperationException(status.Phase);
+                    }
+                    if (snapshot.Value.MaximumForbiddenRetries < 1 || snapshot.Value.MaximumForbiddenRetries > 20)
+                    {
+                        Update(() => status.Phase = "Correct HTTP 403 retries to a value from 1 to 20 before refreshing");
                         throw new InvalidOperationException(status.Phase);
                     }
                     ConfigurationSnapshot.ValidateProgressiveSettings(snapshot.Value);
@@ -1441,6 +1473,7 @@ namespace MediaBrowser.Plugins.TuneIn
                             maxBytes: TuneInCatalogueSession.MaxRefreshBytes, timings: timings,
                             rateLimitRetry: () => Update(() => status.RateLimitRetries++), recentPages: reusablePages,
                             maxRateLimitRetries: snapshot.Value.MaximumConsecutiveRateLimitRetries,
+                            maxForbiddenRetries: snapshot.Value.EnableForbiddenRetries ? snapshot.Value.MaximumForbiddenRetries : 0,
                             diagnosticLink: (category, reason, source, target, station) =>
                                 diagnostics.Record(category, reason, source, target, station));
                         Update(() =>
@@ -1512,6 +1545,7 @@ namespace MediaBrowser.Plugins.TuneIn
                                 else saved = channel.ReadCategorySnapshot(snapshot, category, linked.Token, saved) ?? saved;
                                 var candidate = discovery.CreateDiscoveryPreview(category, saved,
                                     id => directory.MembershipKey(snapshot, id));
+                                if (category == "music") candidate.MusicSubgenres = saved?.MusicSubgenres;
                                 SaveDiscovery(linked.Token, force: true);
                                 listings[category] = candidate;
                                 pacing.Passes++;
@@ -1602,6 +1636,10 @@ namespace MediaBrowser.Plugins.TuneIn
                                 cannotApply = true;
                                 continue;
                             }
+                            if (category == "music")
+                                // Limited discovery still ran with the current setting; only skipped links make it incomplete.
+                                categorySnapshot.MusicSubgenres = staged.DiscoveryIncomplete
+                                    ? previous?.MusicSubgenres : snapshot.Value.IncludeMusicSubgenres;
                             lock (gate) categorySnapshot.StationCounts = categoryCounts[category].Copy();
 
                             if (snapshot.Value.EnableCatalogIdentityDiagnostics && logger != null)
@@ -1837,6 +1875,9 @@ namespace MediaBrowser.Plugins.TuneIn
                             checkpoint.Categories.AddRange(appliedCategories.Select(category => listings[category]));
                         }
                         else checkpoint.Categories = importedCategories.Select(category => listings[category]).ToList();
+                        var importedAt = clock();
+                        foreach (var category in appliedCategories)
+                            listings[category].LastRefreshUtc = importedAt;
                         foreach (var category in appliedCategories)
                             foreach (var item in listings[category].Folders.SelectMany(folder => folder.Items))
                                 item.ForceUpdate = false;
@@ -1863,6 +1904,7 @@ namespace MediaBrowser.Plugins.TuneIn
                         lock (gate)
                             foreach (var category in appliedCategories)
                             {
+                                categoryLastRefreshDates[category] = listings[category].LastRefreshUtc;
                                 categoryStates[category] = listings[category].DiscoveryPartial ? "Partial (applied)"
                                     : listings[category].DiscoveryLimitReason != null ? "Limited (imported)" : "Imported";
                                 categoryLimitReasons[category] = listings[category].DiscoveryLimitReason;
@@ -1893,11 +1935,20 @@ namespace MediaBrowser.Plugins.TuneIn
                             updateArtwork?.Invoke(channel, roots[Array.IndexOf(enabled, category)].Id, linked.Token);
                             lock (gate) listings[category].StationCounts = categoryCounts[category].Copy();
                         }
+                        var refreshedCategories = categories.Where(category => !progressive
+                            || completed.Contains(category) && !progressivelyApplied.Contains(category))
+                            .Where(listings.ContainsKey).ToArray();
+                        var refreshedAt = clock();
+                        foreach (var category in refreshedCategories)
+                            listings[category].LastRefreshUtc = refreshedAt;
                         checkpoint.Categories = enabled.Where(listings.ContainsKey).Select(category => listings[category]).ToList();
                         if ((requestedCategory == null || enabled.Length == 1) && partial.Count == 0
                             && completed.Count == enabled.Length)
                             checkpoint.CompleteBaseline = true;
                         Persist(snapshot, checkpoint, started);
+                        lock (gate)
+                            foreach (var category in refreshedCategories)
+                                categoryLastRefreshDates[category] = refreshedAt;
                     }
                     lock (gate)
                     {
@@ -1974,6 +2025,7 @@ namespace MediaBrowser.Plugins.TuneIn
                 }
                 catch (Exception error)
                 {
+                    diagnostics.RecordEmbyHttpException(error);
                     lock (gate) stoppedPhase = status.Phase;
                     var stalled = error is TuneInCatalogTimeoutException;
                     var cancelled = serverToken.IsCancellationRequested || directory.Snapshot().Key != snapshot.Key;
@@ -1985,7 +2037,12 @@ namespace MediaBrowser.Plugins.TuneIn
                     retryInterrupted = interrupted && activeRecovery.Retries < InterruptionRetryLimit;
                     if (interrupted) activeRecovery.Phase = discovering ? "discovery" : "import";
                     discoveryTime.Stop();
-                    if (discoveryTimedOut || discovering && interrupted)
+                    var discoveryProviderFailure = discovering && !cancelled && !timedOut
+                        && (error is TuneInRateLimitWaitExceededException
+                            || error is TuneInProviderResponseException response
+                                && (response.StatusCode == 403 || response.StatusCode == 408
+                                    || response.StatusCode == 429 || response.StatusCode == 504));
+                    if (discoveryTimedOut || discovering && interrupted || discoveryProviderFailure)
                     {
                         // The attempt token has expired; still honor user cancellation and scope changes.
                         try { SaveDiscovery(serverToken, force: true); }
@@ -1995,8 +2052,7 @@ namespace MediaBrowser.Plugins.TuneIn
                             cancelled = true;
                             error = new OperationCanceledException();
                         }
-                        catch (Exception saveError) when (saveError is IOException || saveError is UnauthorizedAccessException
-                            || saveError is InvalidOperationException || saveError is InvalidDataException)
+                        catch (Exception saveError)
                         {
                             logger?.Warn("TuneIn could not save additional pages after discovery stopped ({0}); earlier checkpoints are unaffected.",
                                 saveError.GetType().Name);

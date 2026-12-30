@@ -31,6 +31,7 @@
     <EmbeddedResource Include="Configuration\configPage.html" />
     <EmbeddedResource Include="Configuration\configPage.js" />
     <EmbeddedResource Include="Images\backdrop.png" />
+    <EmbeddedResource Include="Images\tunein-menu.svg" />
     <EmbeddedResource Include="Images\primary.png" />
     <EmbeddedResource Include="Images\thumb.png" />
     <EmbeddedResource Include="Images\tunein-library.png" />

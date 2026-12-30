@@ -96,6 +96,8 @@ namespace MediaBrowser.Plugins.TuneIn
         public string Category { get; set; }
         public string RootId { get; set; }
         public string Fingerprint { get; set; }
+        public bool? MusicSubgenres { get; set; }
+        public DateTime? LastRefreshUtc { get; set; }
         public bool DiscoveryPartial { get; set; }
         public string DiscoveryLimitReason { get; set; }
         public TuneInStationCounts StationCounts { get; set; }
@@ -365,6 +367,8 @@ namespace MediaBrowser.Plugins.TuneIn
         private long cachedBytes;
         private readonly bool retryRateLimit;
         private readonly int maxRateLimitRetries;
+        private readonly int maxForbiddenRetries;
+        private readonly Func<TimeSpan, CancellationToken, Task> forbiddenDelay;
         private int consecutiveRateLimits;
         private long rateLimitGeneration;
         internal int SkippedBrowseLinks { get; private set; }
@@ -375,10 +379,12 @@ namespace MediaBrowser.Plugins.TuneIn
         {
             internal Action Started;
             internal Action<int> Received;
+            internal Action ForbiddenCooldown;
         }
 
         internal static void MarkRequestStarted() => currentRequest.Value?.Started();
         internal static void MarkResponseReceived(int statusCode) => currentRequest.Value?.Received(statusCode);
+        internal static void MarkForbiddenCooldown() => currentRequest.Value?.ForbiddenCooldown();
 
         internal sealed class FolderRead
         {
@@ -399,7 +405,8 @@ namespace MediaBrowser.Plugins.TuneIn
             bool strictBudget = true, bool retryRateLimit = false, Action<string, string, string> skippedBrowseLink = null,
             int maxPages = MaxPages, TuneInRefreshTimings timings = null, int maxBytes = MaxBytes,
             Action rateLimitRetry = null, IEnumerable<TuneInCachedPage> recentPages = null, int maxRateLimitRetries = 6,
-            Action<string, string, string, string, bool> diagnosticLink = null)
+            Action<string, string, string, string, bool> diagnosticLink = null,
+            int maxForbiddenRetries = 0, Func<TimeSpan, CancellationToken, Task> forbiddenDelay = null)
         {
             this.clock = clock ?? (() => DateTime.UtcNow);
             this.lifetime = lifetime;
@@ -419,6 +426,10 @@ namespace MediaBrowser.Plugins.TuneIn
             if (maxRateLimitRetries < 0 || maxRateLimitRetries > 10)
                 throw new ArgumentOutOfRangeException(nameof(maxRateLimitRetries));
             this.maxRateLimitRetries = maxRateLimitRetries;
+            if (maxForbiddenRetries < 0 || maxForbiddenRetries > 20)
+                throw new ArgumentOutOfRangeException(nameof(maxForbiddenRetries));
+            this.maxForbiddenRetries = maxForbiddenRetries;
+            this.forbiddenDelay = forbiddenDelay ?? Task.Delay;
             foreach (var page in cached ?? Enumerable.Empty<TuneInCachedPage>())
                 if (Fresh(page)) CachePage(page);
         }
@@ -553,12 +564,14 @@ namespace MediaBrowser.Plugins.TuneIn
                 long generation;
                 var rateLimitRecorded = false;
                 var rateLimitAllowed = false;
+                var sharedForbiddenCooldown = false;
                 lock (gate) generation = rateLimitGeneration;
                 try
                 {
                     currentRequest.Value = new RequestAttempt
                     {
                         Started = () => { lock (gate) generation = rateLimitGeneration; },
+                        ForbiddenCooldown = () => sharedForbiddenCooldown = true,
                         Received = code =>
                         {
                             if (code != 429) return;
@@ -578,6 +591,24 @@ namespace MediaBrowser.Plugins.TuneIn
                 catch (TuneInProviderResponseException failure)
                 {
                     received?.Invoke(failure.StatusCode);
+                    if (failure.StatusCode == 403 && Timings != null && maxForbiddenRetries > 0)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if (!Timings.ReserveForbiddenRetry(maxForbiddenRetries)) throw;
+                        if (!sharedForbiddenCooldown)
+                        {
+                            Interlocked.Increment(ref Timings.BackoffWaiters);
+                            var backoff = Stopwatch.StartNew();
+                            try { await forbiddenDelay(TimeSpan.FromSeconds(60), token).ConfigureAwait(false); }
+                            finally
+                            {
+                                Interlocked.Decrement(ref Timings.BackoffWaiters);
+                                lock (Timings.Gate) Timings.Backoff += backoff.Elapsed;
+                            }
+                        }
+                        token.ThrowIfCancellationRequested();
+                        continue;
+                    }
                     if (failure.StatusCode != 429 || !retryRateLimit) throw;
                     lock (gate)
                     {

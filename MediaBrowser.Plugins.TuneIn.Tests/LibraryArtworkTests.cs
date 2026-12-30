@@ -523,15 +523,17 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             proxy.Root = Folder(1, rootId);
             proxy.Root.ParentId = 10;
             var parent = new Channel { InternalId = 10, Name = "Other channel" };
+            var actual = new Channel { InternalId = 11, Name = "Radio" };
             var types = new[] { ImageType.Primary, ImageType.Thumb, ImageType.Backdrop };
             foreach (var type in types)
                 parent.SetImage(new ItemImageInfo { Type = type, Path = "old.png" }, 0);
             proxy.Parent = parent;
+            proxy.Identity = actual;
             var channel = new TuneInChannel(directory, serverHost: DispatchProxy.Create<IServerApplicationHost, HostProxy>(), library: library);
 
-            channel.UpdateCategoryArtwork(rootId, CancellationToken.None);
+            Assert.Throws<InvalidOperationException>(() => channel.UpdateCategoryArtwork(rootId, CancellationToken.None));
             Assert.All(types, type => Assert.Equal("old.png", parent.GetImagePath(type, 0)));
-            parent.Name = "TuneIn";
+            proxy.Identity = parent;
             proxy.FailNextUpdate = true;
             Assert.Throws<InvalidOperationException>(() => channel.UpdateCategoryArtwork(rootId, CancellationToken.None));
             channel.UpdateCategoryArtwork(rootId, CancellationToken.None);
@@ -557,6 +559,7 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             item.SetImage(new ItemImageInfo { Type = ImageType.Primary, Path = "old.png" }, 0);
             item.SetProviderId("TuneInLibraryArtwork", "1");
             proxy.Channels = new BaseItem[] { new Channel { InternalId = 11, Name = "Other" }, item };
+            proxy.Identity = item;
 
             Assert.True(channel.UpdateLibraryArtwork(CancellationToken.None));
             Assert.True(channel.UpdateLibraryArtwork(CancellationToken.None));
@@ -757,6 +760,9 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             InternalItemsQuery inventoryQuery = null;
             var channels = new BaseItem[] { new Channel { InternalId = 1, Name = "TuneIn" } };
             var library = new Moq.Mock<ILibraryManager>();
+            var identity = Guid.NewGuid();
+            library.Setup(value => value.GetNewItemId("Channel TuneIn", typeof(Channel))).Returns(identity);
+            library.Setup(value => value.GetItemById(identity)).Returns(() => channels.FirstOrDefault());
             library.Setup(value => value.GetItemList(Moq.It.IsAny<InternalItemsQuery>(), Moq.It.IsAny<CancellationToken>()))
                 .Returns((InternalItemsQuery query, CancellationToken _) =>
                 {
@@ -817,7 +823,7 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             Assert.Throws<InvalidOperationException>(() => channel.CountCategoryStations(currentRootId, CancellationToken.None));
             channels = new BaseItem[] { new Channel { InternalId = 1, Name = "TuneIn" },
                 new Channel { InternalId = 6, Name = "TuneIn" } };
-            Assert.Throws<InvalidOperationException>(() => channel.CountCategoryStations(currentRootId, CancellationToken.None));
+            Assert.Equal(0, channel.CountCategoryStations(currentRootId, CancellationToken.None));
         }
 
         private static Folder Folder(long id, string externalId)
@@ -839,7 +845,25 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
 
         public class LibraryProxy : DispatchProxy
         {
-            public BaseItem Root { get; set; }
+            private BaseItem root;
+            public Channel Identity { get; set; }
+            public BaseItem Root
+            {
+                get => root;
+                set
+                {
+                    root = value;
+                    if (root == null) return;
+                    if (Identity == null)
+                    {
+                        Identity = new Channel { InternalId = 1000, Name = "Renamed TuneIn" };
+                        Identity.SetProviderId("TuneInLibraryArtwork", TuneInCategoryArtwork.LibraryRevision);
+                        foreach (var type in new[] { ImageType.Primary, ImageType.Thumb, ImageType.Backdrop })
+                            Identity.SetImage(new ItemImageInfo { Type = type, Path = "existing.png" }, 0);
+                    }
+                    if (root.ParentId == 0) root.ParentId = Identity.InternalId;
+                }
+            }
             public BaseItem Parent { get; set; }
             public BaseItem[] Descendants { get; set; } = Array.Empty<BaseItem>();
             public BaseItem[] Channels { get; set; } = Array.Empty<BaseItem>();
@@ -848,6 +872,12 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             public InternalItemsQuery LastInventoryQuery { get; private set; }
             protected override object Invoke(MethodInfo method, object[] args)
             {
+                if (method.Name == "GetNewItemId")
+                {
+                    Assert.Equal("Channel TuneIn", args[0]);
+                    Assert.Equal(typeof(Channel), args[1]);
+                    return new Guid("8222eaab-c887-4fc6-9bd3-6cd8f0d7b920");
+                }
                 if (method.Name == "GetItemList")
                 {
                     var query = (InternalItemsQuery)args[0];
@@ -858,7 +888,10 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                     return Descendants.Skip(query.StartIndex ?? 0).Take(query.Limit ?? 100).ToArray();
                 }
                 if (method.Name == "GetItemById")
+                {
+                    if (args[0] is Guid) return Identity;
                     return Parent != null && args[0] is long id && Parent.InternalId == id ? Parent : null;
+                }
                 if (method.Name == "UpdateItem")
                 {
                     if (FailNextUpdate) { FailNextUpdate = false; throw new InvalidOperationException("Image update failed."); }

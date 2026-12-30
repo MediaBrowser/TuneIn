@@ -58,8 +58,7 @@ namespace MediaBrowser.Plugins.TuneIn
                     IsMainConfigPage = true,
                     EnableInMainMenu = true,
                     EnableInUserMenu = false,
-                    MenuSection = "advanced",
-                    MenuIcon = "radio"
+                    MenuIcon = ReadMenuIcon()
                 },
                 new PluginPageInfo
                 {
@@ -67,6 +66,14 @@ namespace MediaBrowser.Plugins.TuneIn
                     EmbeddedResourcePath = GetType().Namespace + ".Configuration.configPage.js"
                 }
             };
+        }
+
+        private static string ReadMenuIcon()
+        {
+            using (var stream = typeof(Plugin).Assembly.GetManifestResourceStream("MediaBrowser.Plugins.TuneIn.Images.tunein-menu.svg")
+                ?? throw new InvalidOperationException("The TuneIn menu icon is missing."))
+            using (var reader = new StreamReader(stream))
+                return reader.ReadToEnd();
         }
 
         public override void UpdateConfiguration(BasePluginConfiguration configuration)
@@ -79,6 +86,9 @@ namespace MediaBrowser.Plugins.TuneIn
                 value.NavigationSecret = Configuration.NavigationSecret;
                 value.HasStartedCatalogRefresh = Configuration.HasStartedCatalogRefresh;
                 value.SkipOptionalStartupChecks = Configuration.SkipOptionalStartupChecks;
+                // Only SaveDiagnosticsIssueRepository (compare-and-swap under this gate) may change the reporting
+                // destination, so a full save from a stale tab cannot overwrite or race a newer repository save.
+                value.DiagnosticsIssueRepository = Configuration.DiagnosticsIssueRepository;
                 TuneInRefreshService.UpdateConfiguration(() =>
                 {
                     var accepted = ApplyDiscoveryRiskAcceptance(Configuration, value, DateTime.UtcNow);
@@ -92,7 +102,9 @@ namespace MediaBrowser.Plugins.TuneIn
                             value.SettingsSaved = previousSaved;
                             throw;
                         }
+                        TuneInRequests.Pacer.ConfigurationChanged();
                         discoveryRiskToken = null;
+                        if (!value.CaptureCatalogErrorResponse) TuneInResponseDiagnostics.Clear();
                         if (accepted) TuneInRefreshService.LogDiscoveryRiskAcceptance();
                         TuneInPlayback.CancelChangedScopes();
                     });
@@ -144,6 +156,25 @@ namespace MediaBrowser.Plugins.TuneIn
             value.DiscoveryImportRiskVersion = DiscoveryImportRiskVersion;
             value.DiscoveryImportRiskAcceptedUtc = now;
             return true;
+        }
+
+        internal void SaveDiagnosticsIssueRepository(string repository, string expected)
+        {
+            lock (configurationGate)
+            {
+                var value = Configuration;
+                var previous = value.DiagnosticsIssueRepository;
+                if (!string.Equals(string.IsNullOrEmpty(previous) ? null : previous, expected, StringComparison.Ordinal))
+                    throw new InvalidOperationException("The reporting destination changed in another session. Reload settings and choose it again.");
+                // Only the reporting destination changes, so the settings lock and all other saved values stay as they are.
+                value.DiagnosticsIssueRepository = repository;
+                try { base.UpdateConfiguration(value); }
+                catch
+                {
+                    value.DiagnosticsIssueRepository = previous;
+                    throw;
+                }
+            }
         }
 
         internal void MarkCatalogRefreshStarted()

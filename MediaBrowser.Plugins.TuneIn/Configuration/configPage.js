@@ -22,7 +22,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         'EnableLocalRadio', 'EnableMusic', 'EnableLanguage', 'EnableLocation', 'EnableTalk',
         'EnableSports', 'EnablePodcasts', 'EnableFavorites', 'Languages', 'Locations', 'Music',
         'LocalCities', 'LanguageMode', 'LocationMode', 'MusicMode', 'TalkMode', 'TalkIds',
-        'SportsMode', 'SportsIds', 'PodcastsMode', 'PodcastIds', 'LocalMode'
+        'SportsMode', 'SportsIds', 'PodcastsMode', 'PodcastIds', 'LocalMode', 'IncludeMusicSubgenres'
     ];
     var progressiveSettings = [
         ['ProgressiveFirstEntries', '.progressiveFirstEntries', 10000, 50, 'first pass entries'],
@@ -237,7 +237,9 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
     }
 
     function filteringSnapshot(config) {
-        return filteringSettings.map(function (key) { return config[key]; });
+        return filteringSettings.map(function (key) {
+            return key === 'IncludeMusicSubgenres' ? config[key] !== false : config[key];
+        });
     }
 
     function normalizeLocalSource(source) {
@@ -275,6 +277,121 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         feedbackMessage(instance.view.querySelector('.diagnosticsMessage'), text, error);
     }
 
+    function diagnosticsRepositoryValid(value) {
+        return /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/[A-Za-z0-9._-]{1,100}(?![\s\S])/.test(value) &&
+            !/\.git$/i.test(value) && !/\/\.{1,2}$/.test(value);
+    }
+
+    function diagnosticsDestinationValue(instance) {
+        var choice = instance.view.querySelector('.diagnosticsDestination').value;
+        return choice === 'custom' ? instance.view.querySelector('.diagnosticsCustomRepository').value : choice;
+    }
+
+    function diagnosticsSavedRepository(instance) {
+        return instance.config && instance.config.DiagnosticsIssueRepository || '';
+    }
+
+    function diagnosticsDestinationPending(instance) {
+        return (diagnosticsDestinationValue(instance) || '').toLowerCase() !== diagnosticsSavedRepository(instance).toLowerCase();
+    }
+
+    // The reporting destination is saved on its own, so the settings lock does not apply to it.
+    function diagnosticsRepositoryBlocked(instance) {
+        return !instance.config || !instance.diagnostics || !!instance.diagnostics.repositorySaving || !!instance.saving;
+    }
+
+    function diagnosticsRepositoryControls(instance) {
+        var view = instance.view, blocked = diagnosticsRepositoryBlocked(instance);
+        view.querySelector('.diagnosticsDestination').disabled = blocked;
+        var valid = diagnosticsDestinationFeedback(instance);
+        view.querySelector('.diagnosticsRepositorySave').disabled = blocked || !valid || !diagnosticsDestinationPending(instance);
+    }
+
+    function diagnosticsDestinationFeedback(instance) {
+        var view = instance.view, custom = view.querySelector('.diagnosticsDestination').value === 'custom';
+        var input = view.querySelector('.diagnosticsCustomRepository');
+        var invalid = custom && !diagnosticsRepositoryValid(input.value);
+        view.querySelector('.diagnosticsCustomContainer').hidden = !custom;
+        input.disabled = diagnosticsRepositoryBlocked(instance) || !custom;
+        if (invalid) input.setAttribute('aria-invalid', 'true');
+        else input.removeAttribute('aria-invalid');
+        feedbackMessage(view.querySelector('.diagnosticsDestinationStatus'), invalid
+            ? 'Invalid GitHub repository. Enter a valid owner/repo, or choose another destination.'
+            : '', invalid);
+        return !invalid;
+    }
+
+    function diagnosticsDestinationChanged(instance) {
+        diagnosticsRepositoryControls(instance);
+        feedbackMessage(instance.view.querySelector('.diagnosticsRepositorySaveStatus'), '');
+        var state = instance.diagnostics;
+        if (!state) return;
+        var pending = diagnosticsDestinationPending(instance);
+        state.destinationPending = pending;
+        state.listVersion++;
+        diagnosticsClearPreview(instance);
+        diagnosticsMessage(instance, pending ? 'Save the repository, then select the pack again to review the draft.' : '');
+    }
+
+    function diagnosticsSetDestination(instance, value) {
+        var view = instance.view, select = view.querySelector('.diagnosticsDestination');
+        var known = ['MediaBrowser/TuneIn', 'oconnoradv/EmbyTuneIn'].find(function (item) {
+            return typeof value === 'string' && item.toLowerCase() === value.toLowerCase();
+        });
+        select.value = !value ? '' : known || 'custom';
+        view.querySelector('.diagnosticsCustomRepository').value = value && !known ? value : '';
+        diagnosticsRepositoryControls(instance);
+    }
+
+    function diagnosticsSaveRepository(instance) {
+        var state = instance.diagnostics, view = instance.view, config = instance.config;
+        if (!state || !diagnosticsCurrent(instance, state) || diagnosticsRepositoryBlocked(instance) ||
+            view.querySelector('.diagnosticsRepositorySave').disabled) return;
+        var value = diagnosticsDestinationValue(instance) || '';
+        var status = view.querySelector('.diagnosticsRepositorySaveStatus');
+        state.repositorySaving = true;
+        state.listVersion++;
+        diagnosticsClearPreview(instance);
+        diagnosticsRepositoryControls(instance);
+        feedbackMessage(status, 'Saving the reporting repository...');
+        return diagnosticsRequest('/Repository', { Repository: value, ExpectedRepository: diagnosticsSavedRepository(instance) })
+            .then(function (result) {
+                if (!diagnosticsCurrent(instance, state) || instance.config !== config) return;
+                config.DiagnosticsIssueRepository = value || null;
+                if (instance.savedFilteringConfig) instance.savedFilteringConfig.DiagnosticsIssueRepository = value || null;
+                state.destinationPending = diagnosticsDestinationPending(instance);
+                diagnosticsApplyList(instance, result);
+                feedbackMessage(status, 'Repository saved. Other settings and the settings lock were not changed.');
+                if (!state.storageError && !state.reportingError)
+                    diagnosticsMessage(instance, 'Select the pack again to review the draft for the saved repository.');
+            }).catch(function () {
+                if (diagnosticsCurrent(instance, state))
+                    feedbackMessage(status, 'Could not save the repository. It may have been changed in another session; reload the page and try again.', true);
+            }).finally(function () {
+                if (!diagnosticsCurrent(instance, state)) return;
+                state.repositorySaving = false;
+                diagnosticsRepositoryControls(instance);
+                diagnosticsControls(instance);
+                if (state.listAgain) { state.listAgain = false; diagnosticsLoad(instance); }
+            });
+    }
+
+    // Another tab may have saved the repository; follow the server's persisted value and keep any unsaved choice.
+    function diagnosticsSyncSavedRepository(instance, result) {
+        var state = instance.diagnostics, config = instance.config;
+        if (!config || state.repositorySaving || !Object.prototype.hasOwnProperty.call(result, 'SavedRepository')) return;
+        var saved = typeof result.SavedRepository === 'string' && result.SavedRepository ? result.SavedRepository : null;
+        if ((config.DiagnosticsIssueRepository || null) === saved) return;
+        var keepChoice = state.destinationPending;
+        config.DiagnosticsIssueRepository = saved;
+        if (instance.savedFilteringConfig) instance.savedFilteringConfig.DiagnosticsIssueRepository = saved;
+        if (!keepChoice) diagnosticsSetDestination(instance, saved);
+        state.destinationPending = diagnosticsDestinationPending(instance);
+        diagnosticsRepositoryControls(instance);
+        feedbackMessage(instance.view.querySelector('.diagnosticsRepositorySaveStatus'),
+            'The saved repository was changed in another session and is now ' + (saved || 'not configured') + '.');
+    }
+
     function diagnosticsClearDraftLink(instance) {
         var link = instance.view.querySelector('.diagnosticsDraftLink');
         link.hidden = true;
@@ -289,7 +406,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
 
     function diagnosticsControls(instance) {
         var state = instance.diagnostics, view = instance.view, pack = state.preview;
-        var reporting = !!pack && !!pack.Repository && !pack.ReportingError && !!pack.DraftUrl &&
+        var reporting = !state.destinationPending && !state.repositorySaving && !!pack && !!pack.Repository && !pack.ReportingError && !!pack.DraftUrl &&
             pack.Repository === state.repository && !state.reportingError &&
             diagnosticsValidUrl(pack.DraftUrl, pack.Repository, pack);
         view.querySelector('.diagnosticsCapture').disabled = !!state.busy || !!state.storageError || !state.latest || !state.captureAvailable;
@@ -328,7 +445,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         view.querySelector('.diagnosticsPackHint').textContent = pack.PublicNavigationIncluded
             ? 'This pack includes public navigation details.' : 'This pack excludes public navigation details.';
         if (pack.ReportingError || state.reportingError)
-            diagnosticsMessage(instance, 'Reporting requires an approved GitHub owner/repo in DiagnosticsIssueRepository. See the installation documentation; local capture and download remain available.', true);
+            diagnosticsMessage(instance, 'Reporting requires a valid GitHub owner/repo in DiagnosticsIssueRepository. Choose and save a destination above; local capture and download remain available.', true);
         diagnosticsControls(instance);
     }
 
@@ -343,6 +460,19 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         state.captureAvailable = result.CaptureAvailable === true;
         state.packs = Array.isArray(result.Packs) ? result.Packs : [];
         state.hasStoredPacks = result.HasStoredPacks === true || !!state.packs.length;
+        var unreadable = typeof result.UnreadablePacks === 'number' && result.UnreadablePacks > 0 ? result.UnreadablePacks : 0;
+        var futureDated = typeof result.FutureDatedPacks === 'number' && result.FutureDatedPacks > 0 ? result.FutureDatedPacks : 0;
+        var warning = view.querySelector('.diagnosticsPackWarning');
+        var warnings = [];
+        if (unreadable) warnings.push(
+            unreadable + (unreadable === 1 ? ' saved pack' : ' saved packs') +
+                ' could not be safely read or verified (for example, because an entry is linked, inaccessible, corrupt or from an older plugin version). They are not listed and may prevent new captures; use Delete all packs or remove the entry after checking it.');
+        if (futureDated) warnings.push(
+            futureDated + (futureDated === 1 ? ' saved pack has' : ' saved packs have') +
+                ' a capture time in the future. Check the Emby server clock. These packs remain available and count toward storage limits; they expire seven days after their capture time.');
+        warning.textContent = warnings.join(' ');
+        warning.hidden = !warnings.length;
+        diagnosticsSyncSavedRepository(instance, result);
         if (oldRepository !== state.repository) diagnosticsResetReview(instance);
         var latest = state.latest;
         view.querySelector('.diagnosticsLatest').textContent = latest
@@ -375,7 +505,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         if (state.storageError)
             diagnosticsMessage(instance, state.storageError, true);
         else if (state.reportingError)
-            diagnosticsMessage(instance, 'Reporting requires an approved GitHub owner/repo in DiagnosticsIssueRepository. See the installation documentation; local capture and download remain available.', true);
+            diagnosticsMessage(instance, 'Reporting requires a valid GitHub owner/repo in DiagnosticsIssueRepository. Choose and save a destination above; local capture and download remain available.', true);
         else if (oldStorageError) diagnosticsMessage(instance, '');
         diagnosticsControls(instance);
     }
@@ -973,6 +1103,29 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         return instance.view.querySelector('.configurationCompleted').checked;
     }
 
+    function schedulesChanged(instance) {
+        if (!instance.savedFilteringConfig) return false;
+        var saved = new Map((instance.savedFilteringConfig.RefreshSchedules || []).map(function (schedule) {
+            return [schedule.Category, schedule.IntervalHours];
+        }));
+        return Array.from(new Set(Array.from(saved.keys()).concat(Array.from(instance.refreshSchedules.keys()))))
+            .some(function (category) {
+                return (saved.get(category) || 0) !== (instance.refreshSchedules.get(category) || 0);
+            });
+    }
+
+    function renderScheduleChanges(instance) {
+        var changed = schedulesChanged(instance);
+        instance.view.querySelector('.scheduleChanges').hidden = !changed;
+        instance.view.querySelector('.scheduleSaveControls').hidden = !changed;
+    }
+
+    function scheduleFeedback(instance, selector, text, error) {
+        var element = instance.view.querySelector(selector);
+        feedbackMessage(element, text, error);
+        element.hidden = !text;
+    }
+
     function setupErrors(instance) {
         var errors = {};
         if (!instance.config || !browsingSelected(instance)) return errors;
@@ -1023,7 +1176,8 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         var filtering = browsingSelected(instance);
         var eligible = filtering && enabledCount > Object.keys(errors).length;
         var requirements = filtering && enabledCount > 0 && !Object.keys(errors).length;
-        var saved = instance.setupSaved && !instance.setupDirty &&
+        var dirty = instance.setupDirty || schedulesChanged(instance);
+        var saved = instance.setupSaved && !dirty &&
             instance.savedFilteringConfig && instance.savedFilteringConfig.SchemaVersion === 1;
         var readyItems = [];
         function item(selector, ready, text) {
@@ -1048,7 +1202,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         var setupComplete = instance.setupSaved && instance.savedFilteringConfig &&
             instance.savedFilteringConfig.SchemaVersion === 1 && baseline && channel === true;
         view.querySelector('.tuneInReadiness').hidden = setupComplete || readyItems.every(function (ready) { return ready; });
-        view.querySelector('.settingsChangeNotice').hidden = !setupComplete || !instance.setupDirty;
+        view.querySelector('.settingsChangeNotice').hidden = !setupComplete || !dirty;
         instance.selectorErrors.forEach(function (element, key) {
             var selectorError = errors[key] && (key !== 'local' || view.querySelector('.localSource').value === 'regions')
                 ? errors[key] : '';
@@ -1101,8 +1255,10 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
     function showSaveHistory(instance, saved, filteringConfigured) {
         var view = instance.view;
         view.querySelector('.globalSummary').parentNode.setAttribute('data-saved', String(saved));
+        view.querySelector('.settingsSavedState').textContent = saved ? ' - Saved' : '';
         var browsing = view.querySelector('.browsingSummary').parentNode;
         browsing.setAttribute('data-filtering-configured', String(!!filteringConfigured));
+        view.querySelector('.filteringConfiguredState').textContent = filteringConfigured ? ' - Configured' : '';
         browsing.open = !filteringConfigured;
         ['.globalSummary', '.categoriesSummary', '.stationSelectionsSummary'].forEach(function (selector) {
             view.querySelector(selector).parentNode.open = !saved;
@@ -1116,22 +1272,35 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
     function editing(instance) {
         var disabled = !!editingBlocked(instance);
         var catalogDisabled = disabled || !browsingSelected(instance);
+        var namingDisabled = disabled || !instance.libraryNameState || instance.libraryNameState.busy
+            || instance.libraryNameState.current === null;
+        instance.view.querySelector('.tuneInLibraryName').disabled = namingDisabled;
+        instance.view.querySelector('.tuneInLibraryNameSave').disabled = namingDisabled;
+        instance.view.querySelector('.tuneInLibraryNameReset').disabled = namingDisabled;
+        instance.view.querySelector('.tuneInLibraryNameReload').disabled =
+            !instance.libraryNameState || instance.libraryNameState.busy;
         instance.view.querySelector('.loginFields').disabled = catalogDisabled;
         instance.view.querySelector('.configurationFields').disabled = catalogDisabled;
         instance.view.querySelectorAll('.globalFields').forEach(function (fields) { fields.disabled = disabled; });
+        diagnosticsRepositoryControls(instance);
         instance.view.querySelector('.artworkUpload').disabled = disabled || !!instance.artworkBusy || !!instance.artworkPreflight;
         instance.view.querySelector('.artworkFile').disabled = disabled || !!instance.artworkBusy || !!instance.artworkPreflight;
         instance.view.querySelector('.hideRegionalGenres').disabled = catalogDisabled;
+        instance.view.querySelector('.includeMusicSubgenres').disabled = catalogDisabled;
         instance.view.querySelector('.allowPartialCatalogImport').disabled = catalogDisabled;
         instance.view.querySelector('.apiRequestIntervalSeconds').disabled = catalogDisabled;
+        instance.view.querySelector('.maximumSimultaneousCatalogRequests').disabled = catalogDisabled;
         instance.view.querySelector('.maximumRateLimitWaitMinutes').disabled = catalogDisabled;
         instance.view.querySelector('.maximumConsecutiveRateLimitRetries').disabled = catalogDisabled;
+        instance.view.querySelector('.enableForbiddenRetries').disabled = catalogDisabled;
+        instance.view.querySelector('.maximumForbiddenRetries').disabled = catalogDisabled;
         instance.view.querySelector('.importDeadlineHours').disabled = catalogDisabled;
         instance.view.querySelector('.discoveryDeadlineHours').disabled = catalogDisabled;
         instance.view.querySelector('.maxStationCount').disabled = catalogDisabled;
         instance.view.querySelector('.traversalDepthLimit').disabled = catalogDisabled;
         instance.view.querySelector('.podcastEpisodeOrder').disabled = catalogDisabled;
         instance.view.querySelector('.enableCatalogIdentityDiagnostics').disabled = catalogDisabled;
+        instance.view.querySelector('.captureCatalogErrorResponse').disabled = catalogDisabled;
         instance.view.querySelector('.verifyStoredLibraryAfterImport').disabled = catalogDisabled;
         instance.view.querySelector('.storedLibraryObservationSeconds').disabled = catalogDisabled
             || !instance.view.querySelector('.verifyStoredLibraryAfterImport').checked;
@@ -1141,8 +1310,10 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             instance.view.querySelector(setting[1]).disabled = catalogDisabled
                 || !instance.view.querySelector('.enableDiscoveryProgressiveImport').checked;
         });
-        instance.view.querySelector('.tuneInSettingsSave').disabled = disabled;
-        instance.refreshCategoryRows.forEach(function (row) { row.schedule.disabled = catalogDisabled; });
+        var saveDisabled = disabled || instance.channelScheduleChecks.size > 0;
+        instance.view.querySelector('.tuneInSettingsSave').disabled = saveDisabled;
+        instance.view.querySelector('.scheduleSettingsSave').disabled = saveDisabled;
+        instance.refreshCategoryRows.forEach(function (row) { row.schedule.disabled = catalogDisabled || instance.channelScheduleChecks.size > 0; });
         var toggle = instance.view.querySelector('.settingsLocked');
         var active = instance.refreshBusy || instance.refreshAction || maintenanceInProgress(instance);
         toggle.disabled = !!instance.openingLock || !!instance.openLockFailed || typeof instance.settingsLocked !== 'boolean' || !!instance.lockChanging || !!instance.saving || !!instance.optionalSaving ||
@@ -1153,13 +1324,22 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         state.textContent = confirmed === true ? 'Locked' : confirmed === false ? 'Unlocked' : 'Checking';
         state.setAttribute('data-lock-state', confirmed === true ? 'locked' : confirmed === false ? 'unlocked' : 'unknown');
         var note = instance.view.querySelector('.settingsLockStatus');
+        var refreshNotice = !instance.lockError && !instance.saving && !instance.lockChanging &&
+            !maintenanceInProgress(instance) && (instance.refreshBusy || instance.refreshAction);
         var text = instance.lockError || (instance.saving ? 'Saving and locking settings...' :
             instance.lockChanging ? 'Updating settings lock...' :
             maintenanceInProgress(instance) ? 'Settings cannot be changed while maintenance is active.' :
             instance.refreshBusy || instance.refreshAction ? 'Settings cannot be changed while catalog refresh is active.' :
             !instance.refreshAvailable ? 'Settings are unavailable until refresh status is available.' :
             typeof confirmed === 'boolean' ? '' : 'Reading settings lock...');
-        feedbackMessage(note, text, !!instance.lockError);
+        var indicator = instance.view.querySelector('.settingsLockRefreshIndicator');
+        if (indicator.hidden === !!refreshNotice) indicator.hidden = !refreshNotice;
+        feedbackMessage(instance.view.querySelector('.settingsLockStatusText'), refreshNotice ? ' - ' + text : text);
+        note.setAttribute('data-error', String(!!instance.lockError && !!text));
+        note.setAttribute('data-refreshing', String(!!refreshNotice));
+        if (note.hidden !== !text) note.hidden = !text;
+        if (refreshNotice) note.setAttribute('tabindex', '0');
+        else note.removeAttribute('tabindex');
         renderOptionalChecks(instance, instance.refreshStatus);
     }
 
@@ -1195,11 +1375,29 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
     }
 
     function readChannelRefreshScheduled() {
-        return ApiClient.ajax({ type: 'GET', dataType: 'json', url: ApiClient.getUrl('ScheduledTasks') })
+        var timer;
+        var timeout = new Promise(function (resolve, reject) {
+            timer = setTimeout(function () { reject(new Error('Scheduled tasks check timed out.')); }, 10000);
+        });
+        return Promise.race([
+            ApiClient.ajax({ type: 'GET', dataType: 'json', url: ApiClient.getUrl('ScheduledTasks') }),
+            timeout
+        ])
             .then(function (tasks) {
-                return (tasks || []).filter(isChannelRefreshTask)
+                if (!Array.isArray(tasks)) throw new Error('Invalid scheduled tasks response.');
+                return tasks.filter(isChannelRefreshTask)
                     .some(function (task) { return (task.Triggers || []).length > 0; });
-            });
+            }).finally(function () { clearTimeout(timer); });
+    }
+
+    function renderScheduleCheck(instance) {
+        var checking = instance.channelScheduleChecks.size > 0;
+        var failed = instance.channelScheduleErrors.size > 0;
+        scheduleFeedback(instance, '.scheduleCheckStatus',
+            (checking ? "Checking Emby's channel refresh schedule. " : '') +
+            (failed ? "Could not check Emby's channel refresh schedule; overlap is unknown. Check Advanced > Scheduled Tasks before saving." : ''),
+            failed);
+        editing(instance);
     }
 
     function closeChannelScheduleDialog(instance) {
@@ -1208,14 +1406,32 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         if (dialog.open) dialog.close();
     }
 
+    function adjustChannelSchedule(instance) {
+        var pending = instance.channelSchedulePending;
+        closeChannelScheduleDialog(instance);
+        if (!pending) return;
+        pending.schedule.value = String(pending.previous);
+        instance.refreshSchedules.set(pending.category, pending.previous);
+        renderScheduleChanges(instance);
+        renderReadiness(instance);
+        pending.schedule.focus();
+    }
+
     function confirmChannelSchedule(instance, name, category, schedule, previous) {
         var epoch = instance.viewEpoch;
         var requested = schedule.value;
+        var check = {};
+        instance.channelScheduleChecks.set(category, check);
+        renderScheduleCheck(instance);
         var label = (Array.prototype.find.call(schedule.childNodes || schedule.options || [], function (option) {
             return option.value === requested;
         }) || {}).textContent || '';
         return readChannelRefreshScheduled().then(function (scheduled) {
-            if (!scheduled || epoch !== instance.viewEpoch || schedule.value !== requested) return;
+            if (epoch !== instance.viewEpoch || instance.channelScheduleChecks.get(category) !== check) return;
+            instance.channelScheduleChecks.delete(category);
+            instance.channelScheduleErrors.delete(category);
+            renderScheduleCheck(instance);
+            if (!scheduled || schedule.value !== requested) return;
             var dialog = instance.view.querySelector('.channelScheduleDialog');
             instance.channelSchedulePending = { category: category, schedule: schedule, previous: previous };
             instance.view.querySelector('.channelScheduleText').textContent =
@@ -1223,6 +1439,10 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             if (!dialog.open) dialog.showModal();
         }, function (error) {
             console.error('Unable to check the Refresh Internet Channels schedule.', error);
+            if (epoch !== instance.viewEpoch || instance.channelScheduleChecks.get(category) !== check) return;
+            instance.channelScheduleChecks.delete(category);
+            instance.channelScheduleErrors.add(category);
+            renderScheduleCheck(instance);
         });
     }
 
@@ -1306,11 +1526,20 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         return /^(Imported|Unchanged|Completed)$/.test(state) ? 'Completed'
             : /^Limited\b/.test(state) ? 'Limited'
             : /^(Partial|Incomplete)\b/.test(state) ? 'Partial'
+            : /^Needs refresh\b/.test(state) ? 'NeedsRefresh'
             : /^(Failed|Error|Timed out|TimedOut)$/.test(state) ? 'Error' : '';
     }
 
-    function setRefreshOutcome(instance, outcome, text) {
+    function categoryStatusOutcome(status, category, state) {
+        var outcome = categoryOutcome(state);
+        var needsReconciliation = !status.Busy && status.DirtyCategory &&
+            (!status.DirtyImportWasScoped || category.Category === status.DirtyCategory);
+        return needsReconciliation && outcome !== 'Error' && outcome !== 'Partial' ? 'NeedsRefresh' : outcome;
+    }
+
+    function setRefreshOutcome(instance, outcome, text, refreshing) {
         instance.refreshSection.setAttribute('data-outcome', outcome);
+        instance.refreshSection.setAttribute('data-refreshing', String(!!refreshing));
         instance.view.querySelector('.refreshOverall').textContent = formatMessage('overall', { status: text });
     }
 
@@ -1322,7 +1551,6 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         toggle.checked = selected === true;
         var blocked = !!editingBlocked(instance);
         toggle.disabled = blocked || (!eligible && selected !== true);
-        view.querySelector('.optionalChecksUnlockHint').hidden = !eligible || !blocked;
     }
 
     function saveOptionalChecks(instance, skip) {
@@ -1741,10 +1969,13 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             instance.refreshDefaultPending = false;
             instance.refreshSection.open = instance.refreshBusy || refreshRequired;
         }
-        var outcomes = (status.Categories || []).map(function (category) { return categoryOutcome(category.State); });
+        var outcomes = (status.Categories || []).map(function (category) {
+            return categoryStatusOutcome(status, category, category.State);
+        });
         var overall = categoryOutcome(status.State);
         if (overall === 'Error' || outcomes.includes('Error')) overall = 'Error';
         else if (overall === 'Partial' || outcomes.includes('Partial')) overall = 'Partial';
+        else if (overall === 'NeedsRefresh' || outcomes.includes('NeedsRefresh')) overall = 'NeedsRefresh';
         else if (overall === 'Limited' || outcomes.includes('Limited')) overall = 'Limited';
         else if (!status.Busy && /^(Completed|NeverRun)$/.test(status.State) &&
             outcomes.length && outcomes.every(function (outcome) { return outcome === 'Completed'; })) overall = 'Completed';
@@ -1752,8 +1983,9 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         // Reaching a configured discovery limit completes per design, so it shares the success color.
         setRefreshOutcome(instance, overall === 'Limited' ? 'Completed' : overall, overall === 'Error' ? 'error'
             : overall === 'Limited' ? 'successful (limited by discovery settings)'
-            : overall === 'Partial' ? 'partial' : overall === 'Completed' ? 'successful'
-            : 'not all categories confirmed successful');
+            : overall === 'Partial' ? 'partial' : overall === 'NeedsRefresh' ? 'refresh needed'
+            : overall === 'Completed' ? 'successful'
+            : 'not all categories confirmed successful', instance.refreshBusy);
         instance.view.querySelector('.refreshIndicator').hidden = !instance.refreshBusy;
         renderCleanup(instance, status.Cleanup);
         instance.maintenanceBusy = status.MaintenanceBusy === true;
@@ -1771,19 +2003,22 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         var elapsed = formatDuration(elapsedSeconds(status));
         var progressAge = formatDuration(progressAgeSeconds(status));
         var pages = typeof status.CatalogPagesCached === 'number' ? status.CatalogPagesCached.toLocaleString() : null;
-        var pageLimit = typeof status.CatalogPagesLimit === 'number' ? status.CatalogPagesLimit.toLocaleString() : null;
         var summary = [];
-        instance.view.querySelector('.refreshSummaryState').textContent =
-            status.State && status.State !== 'NeverRun' ? ' - ' + statusLabel(status.State) : '';
-        if (status.Busy && status.Phase) summary.push(statusLabel(status.Phase));
-        if (category) summary.push(category);
+        var heading = status.State && status.State !== 'NeverRun' ? [statusLabel(status.State)] : [];
+        if (status.Busy && status.Phase) heading.push(statusLabel(status.Phase));
+        if (status.Busy && category) heading.push(category);
+        else if (category) summary.push(category);
+        instance.view.querySelector('.refreshSummaryState').textContent = heading.length ? ' - ' + heading.join(' - ') : '';
         if (status.Busy && status.Phase === 'Importing' && status.ImportFoldersTotal)
             summary.push(formatMessage('folders', { served: formattedNumber(status.ImportFoldersServed), total: formattedNumber(status.ImportFoldersTotal) }, status.ImportFoldersTotal));
         else if (status.Busy && status.Phase === 'Discovering' && pages != null)
             summary.push(formatMessage('pages', { count: pages }, status.CatalogPagesCached));
         if (status.Busy && progressAge) summary.push(formatMessage('progressAgo', { duration: progressAge }));
         else if (!status.Busy && elapsed) summary.push(formatMessage('elapsed', { duration: elapsed }));
-        instance.view.querySelector('.refreshSummaryDetails').textContent = summary.length ? ' - ' + summary.join(' - ') : '';
+        var summaryDetails = instance.view.querySelector('.refreshSummaryDetails');
+        summaryDetails.textContent = summary.length ? ' - ' + summary.join(' - ') : '';
+        if (status.Busy && summary.length) summaryDetails.setAttribute('tabindex', '0');
+        else summaryDetails.removeAttribute('tabindex');
 
         var description = status.State === 'NeverRun' ? 'No Control Panel refresh has run.' :
             [statusLabel(status.State), status.Phase !== status.State ? statusLabel(status.Phase) : null, category].filter(Boolean).join(' - ');
@@ -1799,10 +2034,9 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         if (status.Busy && status.Phase === 'Importing' && status.ImportFoldersTotal)
             work = formatMessage('foldersServed', { served: formattedNumber(status.ImportFoldersServed), total: formattedNumber(status.ImportFoldersTotal) }, status.ImportFoldersTotal);
         else if (status.Busy && status.Phase === 'Discovering' && pages != null) {
-            work = formatMessage(pageLimit == null ? 'catalogPages' : 'catalogPagesLimit',
-                { count: pages, limit: pageLimit }, status.CatalogPagesCached);
+            work = formatMessage('catalogPages', { count: pages }, status.CatalogPagesCached);
             if (status.CategoriesTotal)
-                work += '; ' + formatMessage('categoriesChecked', { checked: formattedNumber(status.CategoriesCompleted), total: formattedNumber(status.CategoriesTotal) }, status.CategoriesTotal);
+                work += '\n' + formatMessage('categoriesChecked', { checked: formattedNumber(status.CategoriesCompleted), total: formattedNumber(status.CategoriesTotal) }, status.CategoriesTotal);
         }
         else if (status.CategoriesTotal)
             work = formatMessage('categoriesChecked', { checked: formattedNumber(status.CategoriesCompleted), total: formattedNumber(status.CategoriesTotal) }, status.CategoriesTotal);
@@ -1913,6 +2147,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             instance.view.querySelector('.refreshFailureLog').textContent = '';
             instance.view.querySelector('.refreshFailureLog').hidden = true;
             instance.view.querySelector('.refreshLogMessage').textContent = '';
+            clearResponsePreview(instance);
         }
         if (instance.refreshSection.open) renderCategoryRefresh(instance, status);
         refreshControls(instance, true);
@@ -1942,13 +2177,22 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         instance.view.querySelector('.refreshCategoryNote').textContent = note;
         var rows = instance.refreshCategoryRows;
         if (Array.from(rows.keys()).join(',') !== categories.map(function (item) { return item.Category; }).join(',')) {
+            instance.channelScheduleChecks.forEach(function (check, category) {
+                instance.channelScheduleErrors.add(category);
+            });
+            instance.channelScheduleChecks.clear();
+            renderScheduleCheck(instance);
             rows.clear();
             list.textContent = '';
             categories.forEach(function (item) {
                 var row = document.createElement('li');
+                var header = document.createElement('div');
+                header.className = 'tuneInRefreshCategoryHeader';
                 var caption = document.createElement('span');
                 caption.className = 'tuneInRefreshCategoryCaption';
                 var captionText = document.createElement('span');
+                var lastRefresh = document.createElement('span');
+                lastRefresh.className = 'tuneInRefreshCategoryLastRefresh';
                 var indicator = document.createElement('span');
                 indicator.className = 'tuneInActivity';
                 indicator.hidden = true;
@@ -1988,16 +2232,25 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
                     if (editingBlocked(instance) || !browsingSelected(instance)) return;
                     var previous = instance.refreshSchedules.get(item.Category) || 0;
                     instance.refreshSchedules.set(item.Category, Number(schedule.value));
+                    instance.channelScheduleChecks.delete(item.Category);
+                    instance.channelScheduleErrors.delete(item.Category);
+                    scheduleFeedback(instance, '.scheduleSaveStatus', '');
+                    renderScheduleChanges(instance);
+                    renderReadiness(instance);
                     if (Number(schedule.value) > 0)
                         return confirmChannelSchedule(instance, categoryLabel(item.Name), item.Category, schedule, previous);
+                    renderScheduleCheck(instance);
                 });
-                row.appendChild(caption);
+                header.appendChild(caption);
+                header.appendChild(lastRefresh);
+                row.appendChild(header);
                 actions.appendChild(counts);
                 actions.appendChild(control);
                 actions.appendChild(schedule);
                 row.appendChild(actions);
                 list.appendChild(row);
-                rows.set(item.Category, { row: row, caption: captionText, indicator: indicator, control: control, schedule: schedule, counts: countValues });
+                rows.set(item.Category, { row: row, caption: captionText, indicator: indicator,
+                    lastRefresh: lastRefresh, control: control, schedule: schedule, counts: countValues });
             });
             $(list).trigger('create');
         }
@@ -2005,7 +2258,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             var active = status.Busy && status.State === 'Running' && !status.SharedImport && status.Category === item.Category;
             var state = !active && (status.QueuedRequests || []).includes(item.Category) ? 'Queued' : item.State;
             var row = rows.get(item.Category);
-            row.row.setAttribute('data-outcome', categoryOutcome(state));
+            row.row.setAttribute('data-outcome', categoryStatusOutcome(status, item, state));
             row.row.setAttribute('data-refreshing', String(!!active));
             row.indicator.hidden = !active;
             var indicatorText = active ? 'Refreshing' : '';
@@ -2021,6 +2274,9 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
                 text = formatMessage('categoryNoLanguageStations', { status: text });
             var caption = rows.get(item.Category).caption;
             if (caption.textContent !== text) caption.textContent = text;
+            var lastRefreshText = 'Last Refresh Date: ' + (item.LastRefreshUtc ? localDate(item.LastRefreshUtc) : 'Not recorded');
+            var lastRefresh = rows.get(item.Category).lastRefresh;
+            if (lastRefresh.textContent !== lastRefreshText) lastRefresh.textContent = lastRefreshText;
             var values = rows.get(item.Category).counts;
             function count(value) {
                 return typeof value === 'number' && Number.isInteger(value) && value >= 0
@@ -2303,6 +2559,12 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         instance.view.querySelector('.refreshCancel').disabled = !available || !instance.refreshBusy || !!instance.refreshAction;
         instance.view.querySelector('.refreshLogButton').disabled = !available || !hasRefreshReport(status)
             || status.Busy || !status.FinishedUtc || !!instance.refreshAction || !!instance.refreshLogAction;
+        instance.view.querySelector('.refreshResponseButton').disabled = !available || !instance.config
+            || !instance.config.CaptureCatalogErrorResponse || !status || status.Busy || !!instance.refreshResponseAction;
+        instance.view.querySelector('.refreshResponseCompareButton').disabled =
+            instance.view.querySelector('.refreshResponseButton').disabled
+            || instance.view.querySelector('.refreshResponsePreview').hidden || !instance.refreshComparisonAvailable
+            || !!instance.refreshComparisonAttempted;
         instance.refreshCategoryRows.forEach(function (row, category) {
             row.control.disabled = blocked(category) || !!(status && status.HasCompleteBaseline === false
                 && (status.Categories || []).length > 1);
@@ -2335,6 +2597,107 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
 
     function hasRefreshReport(status) {
         return !!status && (status.ReportAvailable === true || status.State === 'Error');
+    }
+
+    function clearResponsePreview(instance) {
+        clearTimeout(instance.refreshResponseTimer);
+        var preview = instance.view.querySelector('.refreshResponsePreview');
+        preview.textContent = '';
+        preview.hidden = true;
+        instance.refreshComparisonAttempted = false;
+        instance.refreshComparisonAvailable = false;
+        instance.view.querySelector('.refreshResponseCompareButton').disabled = true;
+        instance.view.querySelector('.refreshResponseMessage').textContent = '';
+    }
+
+    function formatResponseDiagnostic(result) {
+        function value(item) { return item == null ? 'not available' : String(item); }
+        return 'HTTP ' + result.StatusCode + '\nRetry-After: ' + (result.RetryAfter || 'not available')
+            + '\nRequest User-Agent: ' + (result.RequestUserAgent || 'unknown')
+            + '\nRequest Accept: ' + (result.RequestAccept || 'unknown')
+            + '\nConfigured HTTP version: ' + (result.ConfiguredHttpVersion || 'unknown')
+            + '\nEffective HTTP version: ' + (result.EffectiveHttpVersion || 'unknown')
+            + '\nProxy: ' + (result.ProxyConfiguration || 'unknown')
+            + '\n403 retries used in refresh at capture: ' + value(result.ForbiddenRetriesUsed)
+            + '\nReported server: ' + (result.ServerHint || 'not available')
+            + '\nContent-Type: ' + (result.ContentType || 'not available')
+            + '\nCharset: ' + (result.ContentCharset || 'not available')
+            + '\nContent-Encoding: ' + (result.ContentEncoding || 'not available')
+            + '\nContent-Length: ' + value(result.ContentLength)
+            + '\nBody bytes read: ' + value(result.BodyBytesRead)
+            + '\nRedaction removed all visible text: ' + value(result.RedactionRemovedAllText)
+            + '\nCloudflare Ray ID: ' + (result.CloudflareRayId || 'not available')
+            + '\nCloudflare mitigation: ' + (result.CloudflareMitigation || 'not available')
+            + '\nBody: ' + result.BodyStatus + '\n\n' + (result.BodyPreview || '');
+    }
+
+    function retrieveResponsePreview(instance) {
+        if (!instance.refreshVisible || instance.view.querySelector('.refreshResponseButton').disabled) return;
+        var epoch = instance.viewEpoch;
+        var finishedUtc = instance.refreshStatus && instance.refreshStatus.FinishedUtc;
+        var action = {};
+        instance.refreshResponseAction = action;
+        refreshControls(instance, instance.refreshAvailable);
+        return ApiClient.ajax({
+            type: 'GET', dataType: 'json', url: ApiClient.getUrl('TuneIn/Refresh/ResponseDiagnostics')
+        }).then(function (result) {
+            if (epoch !== instance.viewEpoch || !instance.refreshVisible || !instance.refreshStatus
+                || !instance.config || !instance.config.CaptureCatalogErrorResponse
+                || instance.refreshStatus.Busy || instance.refreshStatus.FinishedUtc !== finishedUtc) return;
+            var expires = Date.parse(result.ExpiresUtc);
+            if (!Number.isFinite(expires) || expires <= Date.now()) throw new Error('Response preview expired.');
+            var preview = instance.view.querySelector('.refreshResponsePreview');
+            preview.textContent = formatResponseDiagnostic(result);
+            if (result.Comparison) preview.textContent += '\n\n--- Direct comparison ---\n' + formatResponseDiagnostic(result.Comparison);
+            instance.refreshComparisonAvailable = result.ComparisonAvailable === true;
+            preview.hidden = false;
+            feedbackMessage(instance.view.querySelector('.refreshResponseMessage'), 'Review carefully before sharing.');
+            clearTimeout(instance.refreshResponseTimer);
+            instance.refreshResponseTimer = setTimeout(function () { clearResponsePreview(instance); }, expires - Date.now());
+        }).catch(function () {
+            if (epoch === instance.viewEpoch && instance.refreshVisible)
+                feedbackMessage(instance.view.querySelector('.refreshResponseMessage'), 'No recent response is available, or capture is disabled.', true);
+        }).then(function () {
+            if (instance.refreshResponseAction === action) {
+                instance.refreshResponseAction = null;
+                if (epoch === instance.viewEpoch) refreshControls(instance, instance.refreshAvailable);
+            }
+        });
+    }
+
+    function compareResponse(instance) {
+        if (!instance.refreshVisible || instance.view.querySelector('.refreshResponseCompareButton').disabled) return;
+        var epoch = instance.viewEpoch;
+        var finishedUtc = instance.refreshStatus && instance.refreshStatus.FinishedUtc;
+        var action = {};
+        instance.refreshComparisonAttempted = true;
+        instance.refreshComparisonAvailable = false;
+        instance.refreshResponseAction = action;
+        feedbackMessage(instance.view.querySelector('.refreshResponseMessage'), 'Sending one direct comparison request...');
+        refreshControls(instance, instance.refreshAvailable);
+        return ApiClient.ajax({
+            type: 'POST', dataType: 'json', url: ApiClient.getUrl('TuneIn/Refresh/ResponseDiagnostics/Compare')
+        }).then(function (result) {
+            if (epoch !== instance.viewEpoch || !instance.refreshVisible || !instance.refreshStatus
+                || !instance.config || !instance.config.CaptureCatalogErrorResponse || instance.refreshStatus.Busy
+                || instance.refreshStatus.FinishedUtc !== finishedUtc) return;
+            var expires = Date.parse(result.ExpiresUtc);
+            if (!Number.isFinite(expires) || expires <= Date.now()) throw new Error('Response preview expired.');
+            var preview = instance.view.querySelector('.refreshResponsePreview');
+            if (preview.hidden) return;
+            preview.textContent += '\n\n--- Direct comparison ---\n' + formatResponseDiagnostic(result);
+            feedbackMessage(instance.view.querySelector('.refreshResponseMessage'), 'Review carefully before sharing. The two requests may differ.');
+            clearTimeout(instance.refreshResponseTimer);
+            instance.refreshResponseTimer = setTimeout(function () { clearResponsePreview(instance); }, expires - Date.now());
+        }).catch(function () {
+            if (epoch === instance.viewEpoch && instance.refreshVisible)
+                feedbackMessage(instance.view.querySelector('.refreshResponseMessage'), 'Comparison failed or the response expired; reproduce the failure to try again.', true);
+        }).then(function () {
+            if (instance.refreshResponseAction === action) {
+                instance.refreshResponseAction = null;
+                if (epoch === instance.viewEpoch) refreshControls(instance, instance.refreshAvailable);
+            }
+        });
     }
 
     function retrieveRefreshLog(instance) {
@@ -2401,6 +2764,12 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
                 renderOptionalChecks(instance, null);
                 renderReadiness(instance);
                 setRefreshOutcome(instance, '', 'status unavailable');
+                instance.view.querySelector('.refreshIndicator').hidden = true;
+                instance.refreshCategoryRows.forEach(function (row) {
+                    row.row.setAttribute('data-refreshing', 'false');
+                    row.indicator.hidden = true;
+                    row.indicator.textContent = '';
+                });
                 feedbackMessage(instance.view.querySelector('.refreshStatus'), 'Could not read refresh status. Retrying automatically.', true);
                 if (instance.refreshAnnouncementKey !== 'status-unavailable') {
                     instance.refreshAnnouncementKey = 'status-unavailable';
@@ -2484,13 +2853,22 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         event.preventDefault();
         var instance = this;
         var epoch = instance.viewEpoch;
-        if (editingBlocked(instance)) return false;
+        if (editingBlocked(instance) || instance.channelScheduleChecks.size || instance.channelSchedulePending ||
+            instance.diagnostics && instance.diagnostics.repositorySaving) return false;
+        scheduleFeedback(instance, '.scheduleSaveStatus',
+            'Settings were not saved. Check the validation messages above.', true);
         clearSettingError(instance);
+        // The server keeps its persisted reporting destination on full saves; only Save repository changes it.
         var config = Object.assign({}, instance.config);
         var coordinates = instance.view.querySelector('.txtLatLon').value.trim();
         var requestInterval = String(instance.view.querySelector('.apiRequestIntervalSeconds').value || '').trim();
         if (!/^[0-9]+$/.test(requestInterval) || Number(requestInterval) < 1 || Number(requestInterval) > 30) {
             settingError(instance, '.apiRequestIntervalSeconds', 'Use a whole number from 1 to 30 for the API request interval.');
+            return false;
+        }
+        var maximumSimultaneousCatalogRequests = String(instance.view.querySelector('.maximumSimultaneousCatalogRequests').value || '').trim();
+        if (!/^[0-9]+$/.test(maximumSimultaneousCatalogRequests) || Number(maximumSimultaneousCatalogRequests) < 1 || Number(maximumSimultaneousCatalogRequests) > 4) {
+            settingError(instance, '.maximumSimultaneousCatalogRequests', 'Use a whole number from 1 to 4 for maximum simultaneous catalog requests.');
             return false;
         }
         var discoveryDeadline = String(instance.view.querySelector('.discoveryDeadlineHours').value || '').trim();
@@ -2502,6 +2880,11 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         var rateLimitRetries = String(instance.view.querySelector('.maximumConsecutiveRateLimitRetries').value).trim();
         if (!/^[0-9]+$/.test(rateLimitRetries) || Number(rateLimitRetries) > 10) {
             settingError(instance, '.maximumConsecutiveRateLimitRetries', 'Use a whole number from 0 to 10 for consecutive HTTP 429 retries.');
+            return false;
+        }
+        var forbiddenRetries = String(instance.view.querySelector('.maximumForbiddenRetries').value).trim();
+        if (!/^[0-9]+$/.test(forbiddenRetries) || Number(forbiddenRetries) < 1 || Number(forbiddenRetries) > 20) {
+            settingError(instance, '.maximumForbiddenRetries', 'Use a whole number from 1 to 20 for HTTP 403 retries per refresh.');
             return false;
         }
         if (!/^[0-9]+$/.test(discoveryDeadline) || Number(discoveryDeadline) < 2 || Number(discoveryDeadline) > 48) {
@@ -2572,18 +2955,23 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         config.Username = instance.view.querySelector('.txtUsername').value.trim() || null;
         config.LatLon = coordinates || null;
         config.ApiRequestIntervalSeconds = Number(requestInterval);
+        config.MaximumSimultaneousCatalogRequests = Number(maximumSimultaneousCatalogRequests);
         config.MaximumRateLimitWaitMinutes = Number(maximumRateLimitWait);
         config.MaximumConsecutiveRateLimitRetries = Number(rateLimitRetries);
+        config.EnableForbiddenRetries = instance.view.querySelector('.enableForbiddenRetries').checked;
+        config.MaximumForbiddenRetries = Number(forbiddenRetries);
         config.ImportDeadlineHours = Number(importDeadline);
         config.DiscoveryDeadlineHours = Number(discoveryDeadline);
         config.MaxStationCount = maxStationCount === '' ? null : Number(maxStationCount);
         config.TraversalDepthLimit = Number(traversalDepth);
         config.PodcastEpisodeOrder = instance.view.querySelector('.podcastEpisodeOrder').value;
         config.EnableCatalogIdentityDiagnostics = instance.view.querySelector('.enableCatalogIdentityDiagnostics').checked;
+        config.CaptureCatalogErrorResponse = instance.view.querySelector('.captureCatalogErrorResponse').checked;
         config.VerifyStoredLibraryAfterImport = observationEnabled;
         if (validObservationWait) config.StoredLibraryObservationSeconds = Number(observationWait);
         config.AllowDirectHlsPlayback = instance.view.querySelector('.allowDirectHlsPlayback').checked;
         config.HideRegionalGenres = instance.view.querySelector('.hideRegionalGenres').checked;
+        config.IncludeMusicSubgenres = instance.view.querySelector('.includeMusicSubgenres').checked;
         config.AllowPartialCatalogImport = instance.view.querySelector('.allowPartialCatalogImport').checked;
         config.EnableDiscoveryProgressiveImport = instance.view.querySelector('.enableDiscoveryProgressiveImport').checked;
         config.DiscoveryImportRiskToken = null;
@@ -2602,6 +2990,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             JSON.stringify(filteringSnapshot(instance.savedFilteringConfig || {}));
         instance.saving = true;
         instance.lockError = '';
+        scheduleFeedback(instance, '.scheduleSaveStatus', 'Saving all settings...');
         refreshControls(instance, instance.refreshAvailable);
         loading.show();
         var requiresRiskToken = config.EnableDiscoveryProgressiveImport &&
@@ -2628,8 +3017,13 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
                 }
                 instance.view.querySelector('.discoveryRiskUpgradeNotice').hidden = true;
                 instance.config = config;
+                diagnosticsLoad(instance);
+                if (!config.CaptureCatalogErrorResponse) clearResponsePreview(instance);
                 showSaveHistory(instance, true, !configurationRequired(config));
                 instance.savedFilteringConfig = JSON.parse(JSON.stringify(config));
+                renderScheduleChanges(instance);
+                scheduleFeedback(instance, '.scheduleSaveStatus',
+                    'Settings saved and locked. Saving did not start a refresh.');
                 if (filteringChanged) {
                     instance.refreshDefaultPending = false;
                     instance.refreshSection.open = true;
@@ -2651,6 +3045,8 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             if (epoch !== instance.viewEpoch) return;
             console.error('Unable to save TuneIn configuration.', error);
             message(instance, 'Configuration was not saved. Check the settings lock, validation, connectivity and administrator access, then retry.');
+            scheduleFeedback(instance, '.scheduleSaveStatus',
+                'Settings were not saved. Check the settings lock, validation, connectivity and administrator access, then retry.', true);
         }).finally(function () {
             instance.saving = false;
             if (!instance.refreshVisible) return;
@@ -2669,6 +3065,8 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         instance.maintenanceSection = view.querySelector('.maintenanceSummary').parentNode;
         instance.refreshCategoryRows = new Map();
         instance.refreshSchedules = new Map();
+        instance.channelScheduleChecks = new Map();
+        instance.channelScheduleErrors = new Set();
         instance.selectorErrors = new Map();
         instance.setupControlsReady = false;
         var helpStates = new WeakMap();
@@ -2682,8 +3080,11 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
                 var width = document.documentElement.clientWidth;
                 var height = document.documentElement.clientHeight;
                 var scale = anchor.width / help.offsetWidth || 1;
-                var right = anchor.right + bounds.width <= width - 8;
-                var left = right ? anchor.width : Math.max(8 - anchor.left, Math.min(0, width - 8 - bounds.width - anchor.left));
+                var alignLockHelp = popup.id === 'tuneInLockHelpText';
+                var right = !alignLockHelp && anchor.right + bounds.width <= width - 8;
+                var left = right ? anchor.width : alignLockHelp
+                    ? Math.max(8 - anchor.left, anchor.width - bounds.width)
+                    : Math.max(8 - anchor.left, Math.min(0, width - 8 - bounds.width - anchor.left));
                 var top = right ? Math.max(8 - anchor.top, Math.min(0, height - 8 - bounds.height - anchor.top))
                     : anchor.height;
                 if (!right && anchor.bottom + bounds.height > height - 8 && anchor.top >= bounds.height + 8)
@@ -2734,12 +3135,29 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         });
         bindDisclosure(view.querySelector('.refreshSummary'), function () { instance.refreshDefaultPending = false; });
         view.querySelector('.settingsLocked').addEventListener('change', function () { return changeSettingsLock(instance); });
+        view.querySelector('.tuneInLibraryName').addEventListener('input', function (event) { event.stopPropagation(); });
+        view.querySelector('.tuneInLibraryName').addEventListener('change', function (event) { event.stopPropagation(); });
+        view.querySelector('.tuneInLibraryNameSave').addEventListener('click', function () { return saveLibraryName(instance, false); });
+        view.querySelector('.tuneInLibraryNameReset').addEventListener('click', function () { return saveLibraryName(instance, true); });
+        view.querySelector('.tuneInLibraryNameReload').addEventListener('click', function () { return loadLibraryName(instance); });
+        view.querySelector('.tuneInHeroMotion').addEventListener('change', function () {
+            instance.heroMotionPaused = !this.checked;
+            try {
+                window.localStorage.setItem('tunein.hero.motion.paused', String(instance.heroMotionPaused));
+                instance.heroMotionStorageError = false;
+            } catch (error) {
+                instance.heroMotionStorageError = true;
+            }
+            renderHeroMotion(instance);
+        });
         view.querySelector('.configurationCompleted').addEventListener('change', function () { editing(instance); setupChanged(instance); });
         view.querySelector('.verifyStoredLibraryAfterImport').addEventListener('change', function () { editing(instance); });
         view.querySelector('.tuneInAdvancedGuideLink').addEventListener('click', function (event) {
             event.preventDefault();
             event.stopPropagation();
-            view.querySelector('.tuneInAdvancedGuide').showModal();
+            var guide = view.querySelector('.tuneInAdvancedGuide');
+            guide.showModal();
+            guide.scrollTop = 0;
         });
         view.querySelector('.tuneInAdvancedGuideClose').addEventListener('click', function () {
             view.querySelector('.tuneInAdvancedGuide').close();
@@ -2747,7 +3165,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         view.querySelector('.tuneInAdvancedGuide').addEventListener('close', function () {
             view.querySelector('.tuneInAdvancedGuideLink').focus();
         });
-        ['Artwork', 'Refresh', 'Deletion'].forEach(function (name) {
+        ['Artwork', 'Filtering', 'Refresh', 'Deletion'].forEach(function (name) {
             var link = view.querySelector('.tuneIn' + name + 'GuideLink');
             var dialog = view.querySelector('#tuneIn' + name + 'Guide');
             link.addEventListener('click', function (event) {
@@ -2819,6 +3237,8 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         });
         view.querySelector('form').addEventListener('submit', onSubmit.bind(this));
         view.querySelector('form').addEventListener('invalid', function (event) {
+            scheduleFeedback(instance, '.scheduleSaveStatus',
+                'Settings were not saved. Check the validation messages above.', true);
             for (var parent = event.target.parentElement; parent && parent !== view; parent = parent.parentElement) {
                 if (parent.tagName === 'DETAILS') parent.open = true;
             }
@@ -2911,8 +3331,13 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         view.querySelector('.refreshStart').addEventListener('click', function () { return doRefresh(instance, 'Start'); });
         view.querySelector('.refreshCancel').addEventListener('click', function () { return doRefresh(instance, 'Cancel'); });
         view.querySelector('.refreshLogButton').addEventListener('click', function () { return retrieveRefreshLog(instance); });
+        view.querySelector('.refreshResponseButton').addEventListener('click', function () { return retrieveResponsePreview(instance); });
+        view.querySelector('.refreshResponseCompareButton').addEventListener('click', function () { return compareResponse(instance); });
         view.querySelector('.diagnosticsCapture').addEventListener('click', function () { return diagnosticsCapture(instance); });
         view.querySelector('.diagnosticsPacks').addEventListener('change', function () { return diagnosticsSelect(instance); });
+        view.querySelector('.diagnosticsDestination').addEventListener('change', function () { diagnosticsDestinationChanged(instance); });
+        view.querySelector('.diagnosticsCustomRepository').addEventListener('input', function () { diagnosticsDestinationChanged(instance); });
+        view.querySelector('.diagnosticsRepositorySave').addEventListener('click', function () { return diagnosticsSaveRepository(instance); });
         view.querySelector('.diagnosticsReviewed').addEventListener('change', function () {
             diagnosticsClearDraftLink(instance);
             instance.diagnostics.reviewVersion++;
@@ -3001,12 +3426,10 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             closeChannelScheduleDialog(instance);
         });
         view.querySelector('.channelScheduleAdjust').addEventListener('click', function () {
-            var pending = instance.channelSchedulePending;
-            closeChannelScheduleDialog(instance);
-            if (!pending || editingBlocked(instance)) return;
-            pending.schedule.value = String(pending.previous);
-            instance.refreshSchedules.set(pending.category, pending.previous);
-            pending.schedule.focus();
+            adjustChannelSchedule(instance);
+        });
+        view.querySelector('.channelScheduleDialog').addEventListener('close', function () {
+            if (instance.channelSchedulePending) adjustChannelSchedule(instance);
         });
     }
 
@@ -3050,6 +3473,108 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         art.src = ApiClient.getUrl('TuneIn/PanelArtwork', { v: '2', api_key: ApiClient.accessToken() });
     }
 
+    function libraryNameCurrent(instance, state) {
+        return instance.refreshVisible && instance.libraryNameState === state && instance.viewEpoch === state.epoch;
+    }
+
+    function loadLibraryName(instance) {
+        var state = instance.libraryNameState;
+        if (!state || state.busy) return;
+        state.busy = true;
+        state.current = null;
+        feedbackMessage(instance.view.querySelector('.tuneInLibraryNameStatus'), 'Reading library name...');
+        editing(instance);
+        return ApiClient.ajax({ type: 'GET', dataType: 'json', url: ApiClient.getUrl('TuneIn/Library/Name') })
+            .then(function (result) {
+                if (!libraryNameCurrent(instance, state)) return;
+                if (!result || typeof result.Name !== 'string') throw new Error('Invalid library name response');
+                state.current = result.Name;
+                instance.view.querySelector('.tuneInLibraryName').value = result.Name;
+                feedbackMessage(instance.view.querySelector('.tuneInLibraryNameStatus'), '');
+            }).catch(function (error) {
+                if (!libraryNameCurrent(instance, state)) return;
+                feedbackMessage(instance.view.querySelector('.tuneInLibraryNameStatus'),
+                    'Could not load the TuneIn library name: ' + artworkError(error), true);
+            }).finally(function () {
+                if (!libraryNameCurrent(instance, state)) return;
+                state.busy = false;
+                editing(instance);
+            });
+    }
+
+    function saveLibraryName(instance, reset) {
+        var state = instance.libraryNameState;
+        if (!state || state.busy || state.current === null || editingBlocked(instance)) return;
+        var name = instance.view.querySelector('.tuneInLibraryName').value.trim();
+        if (!reset && (!name || name.length > 100 || /[\u0000-\u001f\u007f-\u009f]/.test(name))) {
+            feedbackMessage(instance.view.querySelector('.tuneInLibraryNameStatus'),
+                'Use a name of 1 to 100 characters without control characters.', true);
+            return;
+        }
+        state.busy = true;
+        editing(instance);
+        feedbackMessage(instance.view.querySelector('.tuneInLibraryNameStatus'), 'Saving library name...');
+        return ApiClient.ajax({ type: 'POST', dataType: 'json', contentType: 'application/json',
+            url: ApiClient.getUrl('TuneIn/Library/Name'),
+            data: JSON.stringify({ ExpectedName: state.current, Name: name, Reset: reset }) })
+            .then(function (result) {
+                if (!libraryNameCurrent(instance, state)) return;
+                if (!result || typeof result.Name !== 'string') throw new Error('Invalid library name response');
+                state.current = result.Name;
+                instance.view.querySelector('.tuneInLibraryName').value = result.Name;
+                feedbackMessage(instance.view.querySelector('.tuneInLibraryNameStatus'), 'Library name saved.');
+            }).catch(function (error) {
+                if (!libraryNameCurrent(instance, state)) return;
+                state.current = null;
+                feedbackMessage(instance.view.querySelector('.tuneInLibraryNameStatus'),
+                    'Could not confirm the change: ' + artworkError(error) + ' Reload the library name before trying again.', true);
+            }).finally(function () {
+                if (!libraryNameCurrent(instance, state)) return;
+                state.busy = false;
+                editing(instance);
+            });
+    }
+
+    function renderHeroMotion(instance) {
+        var reduced = instance.heroMotionMedia && instance.heroMotionMedia.matches;
+        var toggle = instance.view.querySelector('.tuneInHeroMotion');
+        var status = instance.view.querySelector('.tuneInHeroMotionStatus');
+        instance.view.querySelector('.tuneInHero').setAttribute('data-motion-paused',
+            String(!!reduced || !!instance.heroMotionPaused));
+        toggle.checked = !reduced && !instance.heroMotionPaused;
+        toggle.disabled = !!reduced;
+        status.textContent = reduced ? 'Animation paused by your device\'s reduced-motion setting.'
+            : instance.heroMotionStorageError ? 'Browser storage unavailable; this choice will not be saved.' : '';
+    }
+
+    function stopHeroMotion(instance) {
+        if (!instance.heroMotionMedia || !instance.heroMotionChange) return;
+        if (instance.heroMotionMedia.removeEventListener)
+            instance.heroMotionMedia.removeEventListener('change', instance.heroMotionChange);
+        else if (instance.heroMotionMedia.removeListener)
+            instance.heroMotionMedia.removeListener(instance.heroMotionChange);
+        instance.heroMotionChange = null;
+    }
+
+    function startHeroMotion(instance) {
+        stopHeroMotion(instance);
+        try {
+            var stored = window.localStorage.getItem('tunein.hero.motion.paused');
+            if (stored === 'true' || stored === 'false') instance.heroMotionPaused = stored === 'true';
+            instance.heroMotionStorageError = false;
+        } catch (error) {
+            instance.heroMotionStorageError = true;
+        }
+        instance.heroMotionMedia = typeof window.matchMedia === 'function'
+            ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+        instance.heroMotionChange = function () { renderHeroMotion(instance); };
+        if (instance.heroMotionMedia && instance.heroMotionMedia.addEventListener)
+            instance.heroMotionMedia.addEventListener('change', instance.heroMotionChange);
+        else if (instance.heroMotionMedia && instance.heroMotionMedia.addListener)
+            instance.heroMotionMedia.addListener(instance.heroMotionChange);
+        renderHeroMotion(instance);
+    }
+
     Object.assign(View.prototype, BaseView.prototype);
 
     View.prototype.onResume = function () {
@@ -3057,13 +3582,19 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         var instance = this;
         var epoch = instance.viewEpoch = (instance.viewEpoch || 0) + 1;
         instance.refreshVisible = true;
+        startHeroMotion(instance);
+        instance.libraryNameState = { epoch: epoch, current: null, busy: false };
+        loadLibraryName(instance);
         renderArtworkStorage(instance, null);
         checkArtworkStorage(instance);
         watchPinnedHeader(instance);
         instance.diagnostics = { epoch: epoch, packs: [], latest: null, captureAvailable: false,
             repository: null, reportingError: null, storageError: null, hasStoredPacks: false,
             preview: null, previewVersion: 0, reviewVersion: 0,
-            listVersion: 0, listPending: false, listAgain: false, busy: false, refreshSignature: null };
+            listVersion: 0, listPending: false, listAgain: false, busy: false, destinationPending: false, repositorySaving: false,
+            refreshSignature: null };
+        feedbackMessage(instance.view.querySelector('.diagnosticsRepositorySaveStatus'), '');
+        instance.view.querySelector('.diagnosticsPackWarning').hidden = true;
         instance.view.querySelector('.diagnosticsPublic').checked = false;
         instance.view.querySelector('.diagnosticsPacks').value = '';
         instance.view.querySelector('.diagnosticsRepository').textContent = 'Unavailable';
@@ -3088,10 +3619,18 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         instance.view.querySelector('.stationDeletionNotice').hidden = true;
         instance.view.querySelector('.stationDeletionNotice').textContent = '';
         closeChannelScheduleDialog(instance);
+        instance.channelScheduleChecks.clear();
+        instance.channelScheduleErrors.clear();
+        scheduleFeedback(instance, '.scheduleCheckStatus', '');
+        scheduleFeedback(instance, '.scheduleSaveStatus', '');
+        instance.view.querySelector('.scheduleChanges').hidden = true;
+        instance.view.querySelector('.scheduleSaveControls').hidden = true;
         instance.view.querySelector('.refreshFailureLog').textContent = '';
         instance.view.querySelector('.refreshFailureLog').hidden = true;
         instance.view.querySelector('.refreshLogMessage').textContent = '';
         instance.refreshLogAction = null;
+        instance.refreshResponseAction = null;
+        clearResponsePreview(instance);
         instance.config = null;
         instance.refreshStatus = null;
         renderOptionalChecks(instance, null);
@@ -3110,11 +3649,13 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         return ApiClient.getPluginConfiguration(pluginId).then(function (config) {
             if (epoch !== instance.viewEpoch) return;
             instance.config = config;
+            diagnosticsSetDestination(instance, config.DiagnosticsIssueRepository);
             instance.savedFilteringConfig = JSON.parse(JSON.stringify(config));
             renderCatalogRefreshPrompt(instance);
             instance.refreshSchedules = new Map((config.RefreshSchedules || []).map(function (schedule) {
                 return [schedule.Category, schedule.IntervalHours];
             }));
+            renderScheduleChanges(instance);
             instance.refreshCategoryRows.forEach(function (row, category) {
                 row.schedule.value = String(instance.refreshSchedules.get(category) || 0);
             });
@@ -3123,25 +3664,32 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             view.querySelector('.txtLatLon').value = config.LatLon || '';
             view.querySelector('.apiRequestIntervalSeconds').value =
                 config.ApiRequestIntervalSeconds == null ? 3 : Math.min(config.ApiRequestIntervalSeconds, 30);
+            view.querySelector('.maximumSimultaneousCatalogRequests').value =
+                config.MaximumSimultaneousCatalogRequests == null ? 2 : config.MaximumSimultaneousCatalogRequests;
             view.querySelector('.maximumRateLimitWaitMinutes').value =
                 config.MaximumRateLimitWaitMinutes == null ? 15 : config.MaximumRateLimitWaitMinutes;
             view.querySelector('.maximumConsecutiveRateLimitRetries').value =
                 config.MaximumConsecutiveRateLimitRetries == null ? 6 : config.MaximumConsecutiveRateLimitRetries;
+            view.querySelector('.enableForbiddenRetries').checked = config.EnableForbiddenRetries !== false;
+            view.querySelector('.maximumForbiddenRetries').value =
+                config.MaximumForbiddenRetries == null ? 10 : config.MaximumForbiddenRetries;
             view.querySelector('.importDeadlineHours').value =
                 config.ImportDeadlineHours == null ? 24 : config.ImportDeadlineHours;
             view.querySelector('.discoveryDeadlineHours').value =
                 config.DiscoveryDeadlineHours == null ? 12 : config.DiscoveryDeadlineHours;
             view.querySelector('.maxStationCount').value =
-                config.MaxStationCount === undefined ? 500 : config.MaxStationCount == null ? '' : config.MaxStationCount;
+                config.MaxStationCount === undefined ? 1000 : config.MaxStationCount == null ? '' : config.MaxStationCount;
             view.querySelector('.traversalDepthLimit').value =
                 config.TraversalDepthLimit == null ? 10 : config.TraversalDepthLimit;
             view.querySelector('.podcastEpisodeOrder').value = config.PodcastEpisodeOrder || 'Latest';
             view.querySelector('.enableCatalogIdentityDiagnostics').checked = config.EnableCatalogIdentityDiagnostics === true;
+            view.querySelector('.captureCatalogErrorResponse').checked = config.CaptureCatalogErrorResponse === true;
             view.querySelector('.verifyStoredLibraryAfterImport').checked = config.VerifyStoredLibraryAfterImport === true;
             view.querySelector('.storedLibraryObservationSeconds').value =
                 config.StoredLibraryObservationSeconds == null ? 90 : config.StoredLibraryObservationSeconds;
             view.querySelector('.allowDirectHlsPlayback').checked = config.AllowDirectHlsPlayback === true;
             view.querySelector('.hideRegionalGenres').checked = config.HideRegionalGenres !== false;
+            view.querySelector('.includeMusicSubgenres').checked = config.IncludeMusicSubgenres !== false;
             view.querySelector('.allowPartialCatalogImport').checked = config.AllowPartialCatalogImport !== false;
             instance.discoveryRiskAccepted = config.EnableDiscoveryProgressiveImport === true &&
                 config.DiscoveryImportRiskVersion === 2 && !!config.DiscoveryImportRiskAcceptedUtc;
@@ -3200,6 +3748,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
     };
 
     View.prototype.onPause = function () {
+        stopHeroMotion(this);
         this.viewEpoch = (this.viewEpoch || 0) + 1;
         this.refreshAnnouncementKey = null;
         this.view.querySelector('.refreshAnnouncement').textContent = '';
@@ -3212,7 +3761,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         if (diagnosticsDialog.open) diagnosticsDialog.close();
         var guide = this.view.querySelector('.tuneInAdvancedGuide');
         if (guide.open) guide.close();
-        ['Artwork', 'Refresh', 'Deletion'].forEach(function (name) {
+        ['Artwork', 'Filtering', 'Refresh', 'Deletion'].forEach(function (name) {
             var dialog = this.view.querySelector('#tuneIn' + name + 'Guide');
             if (dialog.open) dialog.close();
         }, this);
@@ -3239,6 +3788,8 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         this.view.querySelector('.refreshFailureLog').hidden = true;
         this.view.querySelector('.refreshLogMessage').textContent = '';
         this.refreshLogAction = null;
+        this.refreshResponseAction = null;
+        clearResponsePreview(this);
         if (this.loadingConfig || this.saving) {
             this.loadingConfig = false;
             loading.hide();

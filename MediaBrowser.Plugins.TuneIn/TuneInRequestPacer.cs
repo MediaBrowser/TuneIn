@@ -45,6 +45,16 @@ namespace MediaBrowser.Plugins.TuneIn
                 && RateLimitWaitUntil - now > RateLimitBudget - RateLimitWait;
 
         internal readonly object Gate = new object();
+        internal int ForbiddenRetries;
+        internal bool ReserveForbiddenRetry(int limit)
+        {
+            lock (Gate)
+            {
+                if (ForbiddenRetries >= limit) return false;
+                ForbiddenRetries++;
+                return true;
+            }
+        }
         internal TimeSpan PacerQueue;
         internal TimeSpan Pacing;
         internal TimeSpan Backoff;
@@ -72,7 +82,7 @@ namespace MediaBrowser.Plugins.TuneIn
     internal sealed class TuneInRequestPacer
     {
         private const int SuccessesBeforeRecovery = 20;
-        internal const int MaxParallelCatalogue = 4;
+        internal const int MaxParallelCatalogue = PluginConfiguration.MaxSimultaneousCatalogRequests;
         private readonly object gate = new object();
         private readonly LinkedList<bool> catalogue = new LinkedList<bool>();
         private readonly LinkedList<bool> playback = new LinkedList<bool>();
@@ -85,9 +95,12 @@ namespace MediaBrowser.Plugins.TuneIn
         private bool serialCatalogue;
         private readonly Func<DateTime> clock;
         private readonly Func<TimeSpan, CancellationToken, Task> delay;
+        private readonly Func<int> catalogueLimit;
+        private readonly Func<bool> forbiddenCooldownEnabled;
         private DateTime nextRequestUtc;
         private DateTime retryNotBeforeUtc;
         private DateTime rateLimitNotBeforeUtc;
+        private DateTime forbiddenNotBeforeUtc;
         private readonly HashSet<TuneInRefreshTimings> queuedRefreshes = new HashSet<TuneInRefreshTimings>();
         private DateTime lastRequestUtc;
         private int catalogueIntervalSeconds;
@@ -96,14 +109,18 @@ namespace MediaBrowser.Plugins.TuneIn
         private long catalogueRateLimitGeneration;
 
         internal TuneInRequestPacer(Func<DateTime> clock = null,
-            Func<TimeSpan, CancellationToken, Task> delay = null)
+            Func<TimeSpan, CancellationToken, Task> delay = null, Func<int> catalogueLimit = null,
+            Func<bool> forbiddenCooldownEnabled = null)
         {
             this.clock = clock ?? (() => DateTime.UtcNow);
             this.delay = delay ?? ((duration, token) => Task.Delay(duration, token));
+            this.catalogueLimit = catalogueLimit ?? (() => PluginConfiguration.DefaultSimultaneousCatalogRequests);
+            this.forbiddenCooldownEnabled = forbiddenCooldownEnabled ?? (() => false);
         }
 
         internal async Task<HttpResponseInfo> SendAsync(Func<Task<HttpResponseInfo>> send,
-            int intervalSeconds, CancellationToken token, bool catalogueRequest = false, TuneInRefreshTimings timings = null)
+            int intervalSeconds, CancellationToken token, bool catalogueRequest = false, TuneInRefreshTimings timings = null,
+            Func<HttpResponseInfo, Task> responseHandler = null)
         {
             if (send == null) throw new ArgumentNullException(nameof(send));
             var parallel = catalogueRequest && timings != null;
@@ -144,9 +161,11 @@ namespace MediaBrowser.Plugins.TuneIn
                                 Math.Max(intervalSeconds, catalogueRequest ? catalogueIntervalSeconds : 0))));
                         var now = clock();
                         var catalogReady = catalogue.First != null && (activeCatalogue == 0
-                            || (activeCatalogue < MaxParallelCatalogue && parallelCatalogueActive && !serialCatalogue && catalogue.First.Value));
+                            || (activeCatalogue < Math.Max(PluginConfiguration.MinSimultaneousCatalogRequests,
+                                    Math.Min(MaxParallelCatalogue, catalogueLimit()))
+                                && parallelCatalogueActive && !serialCatalogue && catalogue.First.Value));
                         var playbackReady = playback.First != null && !activePlayback;
-                        var next = playbackReady && (!catalogReady || playbackBurst < PlaybackBurst)
+                        var next = playbackReady && (!catalogReady || now < forbiddenNotBeforeUtc || playbackBurst < PlaybackBurst)
                             ? playback.First : catalogReady ? catalogue.First : null;
                         if (next != turn)
                             slot = slotChanged.Task;
@@ -154,8 +173,11 @@ namespace MediaBrowser.Plugins.TuneIn
                         {
                             var earliest = lastRequestUtc == default(DateTime) ? now : lastRequestUtc + interval;
                             var pacingUntil = earliest > nextRequestUtc ? earliest : nextRequestUtc;
-                            backoff = pacingUntil <= now && retryNotBeforeUtc > now;
-                            wait = (backoff ? retryNotBeforeUtc : pacingUntil) - now;
+                            var backoffUntil = retryNotBeforeUtc;
+                            if (catalogueRequest && forbiddenNotBeforeUtc > backoffUntil)
+                                backoffUntil = forbiddenNotBeforeUtc;
+                            backoff = backoffUntil > now && backoffUntil >= pacingUntil;
+                            wait = (backoff ? backoffUntil : pacingUntil) - now;
                             if (wait <= TimeSpan.Zero)
                             {
                                 if (timings != null)
@@ -239,14 +261,29 @@ namespace MediaBrowser.Plugins.TuneIn
             }
 
             HttpResponseInfo response = null;
-            try { return response = await request.ConfigureAwait(false); }
+            try
+            {
+                try { response = await request.ConfigureAwait(false); }
+                finally
+                {
+                    lock (gate)
+                    {
+                        ObserveResponse(response, catalogueRequest, intervalSeconds, (int)interval.TotalSeconds, requestGeneration);
+                        if (catalogueRequest && response != null)
+                            TuneInCatalogueSession.MarkResponseReceived((int)response.StatusCode);
+                    }
+                }
+                try
+                {
+                    if (responseHandler != null) await responseHandler(response).ConfigureAwait(false);
+                }
+                catch { response?.Dispose(); throw; }
+                return response;
+            }
             finally
             {
                 lock (gate)
                 {
-                    ObserveResponse(response, catalogueRequest, intervalSeconds, (int)interval.TotalSeconds, requestGeneration);
-                    if (catalogueRequest && response != null)
-                        TuneInCatalogueSession.MarkResponseReceived((int)response.StatusCode);
                     if (catalogueRequest) activeCatalogue--;
                     else activePlayback = false;
                     SignalWaiters();
@@ -269,12 +306,24 @@ namespace MediaBrowser.Plugins.TuneIn
             signal.TrySetResult(true);
         }
 
+        internal void ConfigurationChanged()
+        {
+            lock (gate) SignalWaiters();
+        }
+
         private static TaskCompletionSource<bool> NewSlotSignal() =>
             new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         private void ObserveResponse(HttpResponseInfo response, bool catalogueRequest, int configured, int interval, long requestGeneration)
         {
     var code = response == null ? 0 : (int)response.StatusCode;
+    if (catalogueRequest && code == 403 && forbiddenCooldownEnabled())
+    {
+        var until = clock().AddSeconds(60);
+        if (until > forbiddenNotBeforeUtc) forbiddenNotBeforeUtc = until;
+        TuneInCatalogueSession.MarkForbiddenCooldown();
+        SignalWaiters();
+    }
     if (code == 429 || code == 503)
     {
         var retryAfter = response.Headers?.FirstOrDefault(pair =>

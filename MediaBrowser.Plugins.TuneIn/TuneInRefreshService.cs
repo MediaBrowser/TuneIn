@@ -52,6 +52,14 @@ namespace MediaBrowser.Plugins.TuneIn
     [Authenticated(Roles = "Admin")]
     public sealed class GetTuneInRefreshFailureLog : IReturn<TuneInRefreshFailureLog> { }
 
+    [Route("/TuneIn/Refresh/ResponseDiagnostics", "GET")]
+    [Authenticated(Roles = "Admin")]
+    public sealed class GetTuneInResponseDiagnostics : IReturn<TuneInResponseDiagnostic> { }
+
+    [Route("/TuneIn/Refresh/ResponseDiagnostics/Compare", "POST")]
+    [Authenticated(Roles = "Admin")]
+    public sealed class CompareTuneInResponseDiagnostics : IReturn<TuneInResponseDiagnostic> { }
+
     [Route("/TuneIn/Refresh/Start", "POST")]
     [Authenticated(Roles = "Admin")]
     public sealed class StartTuneInRefresh : IReturn<TuneInRefreshStatus>
@@ -181,6 +189,30 @@ namespace MediaBrowser.Plugins.TuneIn
         {
             EnsureAdmin();
             return refresh.GetFailureLog();
+        }
+
+        public TuneInResponseDiagnostic Get(GetTuneInResponseDiagnostics request)
+        {
+            EnsureAdmin();
+            if (!Plugin.Instance.Configuration.CaptureCatalogErrorResponse)
+            {
+                TuneInResponseDiagnostics.Clear();
+                throw new InvalidOperationException("Catalog response capture is disabled.");
+            }
+            return TuneInResponseDiagnostics.Get();
+        }
+
+        public async Task<object> Post(CompareTuneInResponseDiagnostics request)
+        {
+            EnsureAdmin();
+            if (!Plugin.Instance.Configuration.CaptureCatalogErrorResponse)
+            {
+                TuneInResponseDiagnostics.Clear();
+                throw new InvalidOperationException("Catalog response capture is disabled.");
+            }
+            if (refresh.Status().Busy)
+                throw new InvalidOperationException("Wait for the catalog refresh to finish before comparing.");
+            return await TuneInResponseDiagnostics.CompareAsync(Request.CancellationToken).ConfigureAwait(false);
         }
 
         public TuneInRefreshStatus Post(StartTuneInRefresh request)
@@ -321,9 +353,7 @@ namespace MediaBrowser.Plugins.TuneIn
                 {
                     var source = manager.GetChannel<TuneInChannel>();
                     if (source == null) throw new InvalidOperationException("The TuneIn channel is not registered.");
-                    return library.GetItemList(new InternalItemsQuery { IncludeItemTypes = new[] { nameof(Channel) } },
-                        CancellationToken.None).OfType<Channel>()
-                        .SingleOrDefault(channel => string.Equals(channel.Name, source.Name, StringComparison.Ordinal));
+                    return TuneInLibraryIdentity.Find(library);
                 }, logger);
                 shared = new TuneInRefresh(directory, new TuneInRefreshStore(statePath),
                     () => manager.GetChannel<TuneInChannel>(),

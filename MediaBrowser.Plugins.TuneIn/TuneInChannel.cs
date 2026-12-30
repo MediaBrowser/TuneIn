@@ -158,12 +158,10 @@ namespace MediaBrowser.Plugins.TuneIn
             var rootEntry = directory.Resolve(snapshot, folderId);
             if (rootEntry.StationId != null || rootEntry.SelectionId != null || rootEntry.Request != null)
                 throw new InvalidOperationException("TuneIn station counts require a category root.");
-            var channels = library.GetItemList(new InternalItemsQuery { IncludeItemTypes = new[] { nameof(Channel) } }, token)
-                .OfType<Channel>().Where(item => item.Name == Name).ToArray();
-            if (channels.Length != 1) throw new InvalidOperationException("TuneIn channel is unavailable or ambiguous.");
+            var channel = TuneInLibraryIdentity.Require(library);
             var categoryRoots = library.GetItemList(new InternalItemsQuery
             {
-                ParentIds = new[] { channels[0].InternalId }, Recursive = false, IsFolder = true,
+                ParentIds = new[] { channel.InternalId }, Recursive = false, IsFolder = true,
                 Limit = TuneInStagedImport.MaxFolders + 1
             }, token);
             if (categoryRoots.Length > TuneInStagedImport.MaxFolders)
@@ -173,7 +171,7 @@ namespace MediaBrowser.Plugins.TuneIn
             {
                 token.ThrowIfCancellationRequested();
                 var category = TuneInDirectory.GeneratedCategory(snapshot, root.ExternalId, true);
-                if (!(root is Folder) || root.ParentId != channels[0].InternalId || category == null)
+                if (!(root is Folder) || root.ParentId != channel.InternalId || category == null)
                     throw new InvalidOperationException("TuneIn category folder cannot be authenticated.");
                 if (category == rootEntry.Category) roots.Add(root);
             }
@@ -207,13 +205,11 @@ namespace MediaBrowser.Plugins.TuneIn
         {
             if (library == null) return null;
             directory.CheckCurrent(snapshot, token);
-            var channels = library.GetItemList(new InternalItemsQuery { IncludeItemTypes = new[] { nameof(Channel) } }, token)
-                .OfType<Channel>().Where(item => item.Name == Name).ToArray();
-            if (channels.Length > 1) throw new InvalidOperationException("The TuneIn channel is ambiguous.");
-            if (channels.Length == 0) return null;
+            var channel = TuneInLibraryIdentity.Find(library);
+            if (channel == null) return null;
             var rootId = GetCategoryRoot(snapshot, category).Id;
             var categoryRoots = library.GetItemList(new InternalItemsQuery
-            { ParentIds = new[] { channels[0].InternalId }, IsFolder = true, Recursive = false, Limit = TuneInStagedImport.MaxFolders + 1 }, token);
+            { ParentIds = new[] { channel.InternalId }, IsFolder = true, Recursive = false, Limit = TuneInStagedImport.MaxFolders + 1 }, token);
             if (categoryRoots.Length > TuneInStagedImport.MaxFolders)
                 throw new InvalidOperationException("Existing TuneIn channel exceeds its root folder limit.");
             var roots = categoryRoots.Where(item => TuneInDirectory.GeneratedCategory(snapshot, item.ExternalId, true) == category
@@ -221,7 +217,7 @@ namespace MediaBrowser.Plugins.TuneIn
                     || item.ExternalId == rootId)).ToArray();
             if (roots.Length == 0) return null;
             if (requireExactInventory && (roots.Length != 1 || !(roots[0] is Folder)
-                || roots[0].ParentId != channels[0].InternalId || roots[0].ExternalId != rootId))
+                || roots[0].ParentId != channel.InternalId || roots[0].ExternalId != rootId))
                 throw new InvalidOperationException("The stored TuneIn category root is ambiguous.");
             var items = library.GetItemList(new InternalItemsQuery
             { ParentIds = roots.Select(item => item.InternalId).ToArray(), Recursive = true, Limit = TuneInStagedImport.MaxItems + 1 }, token);
@@ -318,7 +314,8 @@ namespace MediaBrowser.Plugins.TuneIn
             {
                 Category = category, RootId = rootId, Folders = folders.Values.ToList(),
                 DiscoveryPartial = previous?.DiscoveryPartial == true,
-                DiscoveryLimitReason = previous?.DiscoveryLimitReason
+                DiscoveryLimitReason = previous?.DiscoveryLimitReason,
+                MusicSubgenres = previous?.MusicSubgenres
             };
             result.Fingerprint = TuneInStagedImport.Fingerprint(result.Folders);
             return result;
@@ -335,9 +332,10 @@ namespace MediaBrowser.Plugins.TuneIn
             if (roots.Length > 1) throw new InvalidOperationException("TuneIn category folder is ambiguous.");
             if (roots.Length == 0) return;
             directory.CheckCurrent(snapshot, token);
-            if (roots[0] is Folder && roots[0].ExternalId == folderId && roots[0].ParentId != 0 &&
-                library.GetItemById(roots[0].ParentId) is Channel channel && channel.Name == Name)
-                UpdateLibraryArtwork(channel);
+            var channel = TuneInLibraryIdentity.Require(library);
+            if (!(roots[0] is Folder) || roots[0].ExternalId != folderId || roots[0].ParentId != channel.InternalId)
+                throw new InvalidOperationException("TuneIn category folder does not belong to the TuneIn channel.");
+            UpdateLibraryArtwork(channel);
             Replace(roots[0]);
             for (var offset = 0; ; offset += 100)
             {
@@ -398,8 +396,8 @@ namespace MediaBrowser.Plugins.TuneIn
         internal bool UpdateLibraryArtwork(CancellationToken token)
         {
             if (serverHost == null || library == null) return false;
-            var channel = library.GetItemList(new InternalItemsQuery { IncludeItemTypes = new[] { nameof(Channel) } }, token)
-                .OfType<Channel>().SingleOrDefault(item => string.Equals(item.Name, Name, StringComparison.Ordinal));
+            token.ThrowIfCancellationRequested();
+            var channel = TuneInLibraryIdentity.Find(library);
             if (channel == null) return false;
             UpdateLibraryArtwork(channel);
             return true;
@@ -453,7 +451,7 @@ namespace MediaBrowser.Plugins.TuneIn
 
         public string Name
         {
-            get { return "TuneIn"; }
+            get { return TuneInLibraryIdentity.ProviderName; }
         }
 
         public string HomePageUrl

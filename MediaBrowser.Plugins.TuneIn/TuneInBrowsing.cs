@@ -246,7 +246,7 @@ namespace MediaBrowser.Plugins.TuneIn
                     {
                         Category = entry.Category, SelectionId = entry.SelectionId, ContentCategory = contentCategory,
                         MusicSelectionId = entry.MusicSelectionId, TopicBranchKey = entry.TopicBranchKey,
-                        Request = next, Name = name,
+                        Request = next, Name = name, MusicSubgenre = entry.MusicSubgenre,
                         LanguageArtworkId = entry.Category == "language" && entry.SelectionId == null
                             && entry.Request.Parameters.GetValueOrDefault("c") == "lang"
                             && !entry.Request.Parameters.ContainsKey("filter")
@@ -256,8 +256,49 @@ namespace MediaBrowser.Plugins.TuneIn
                     }));
                 }
             }
+            if (snapshot.Value.IncludeMusicSubgenres && entry.Category == "music"
+                && !entry.MusicSubgenre && IsMusicGenrePage(request))
+                AddRelatedGenres(snapshot, entry, request, document.Root.Element("body"), items, session);
             return Deduplicate(snapshot, items);
         }
+
+        // TuneIn lists a genre's subgenres in its related group; ContentRows deliberately skips that group.
+        // Only plain genre pages expand it once; subgenre entries carry MusicSubgenre so they never recurse.
+        private void AddRelatedGenres(ConfigurationSnapshot snapshot, NavigationEntry entry, DirectoryRequest request,
+            XElement body, List<ChannelItemInfo> items, TuneInCatalogueSession session)
+        {
+            var related = body.Elements("outline")
+                .FirstOrDefault(row => (TuneInDirectory.Attribute(row, "key") ?? "") == "related");
+            if (related == null) return;
+            var currentId = request.Parameters.GetValueOrDefault("id");
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var row in related.Elements("outline"))
+            {
+                if (TuneInDirectory.Attribute(row, "type") != "link") continue;
+                var name = TuneInDirectory.Attribute(row, "text") ?? "TuneIn";
+                if (name.Length > 256) throw new InvalidDataException("TuneIn label exceeds limit.");
+                var url = TuneInDirectory.Attribute(row, "URL");
+                var link = DirectoryRequest.ParseLink(url,
+                    reason => session?.TrySkipCatalogLink(entry.Category, reason, request, url) == true,
+                    allowSkippingTune: entry.Category == "music" || snapshot.Value.AllowPartialCatalogImport);
+                if (link == null || link.Method != "Browse.ashx") continue;
+                var next = ScopedRequest(snapshot, entry, link);
+                // Popular, location and pagination rows carry filter, pivot or offset; only plain genre links are subgenres.
+                if (next.Parameters.Count != 1 || !next.Parameters.TryGetValue("id", out var id)
+                    || !ConfigurationSnapshot.ValidId(id, "music") || id == currentId || id == entry.SelectionId
+                    || EscapesSelection(snapshot, entry, id) || !seen.Add(id)) continue;
+                items.Add(Folder(snapshot, new NavigationEntry
+                {
+                    Category = entry.Category, SelectionId = entry.SelectionId,
+                    MusicSelectionId = entry.MusicSelectionId, TopicBranchKey = entry.TopicBranchKey,
+                    Request = next, Name = name, MusicSubgenre = true
+                }));
+            }
+        }
+
+        private static bool IsMusicGenrePage(DirectoryRequest request) =>
+            request != null && request.Method == "Browse.ashx" && request.Parameters.ContainsKey("id")
+            && !new[] { "c", "filter", "offset", "pivot", "sid" }.Any(key => request.Parameters.ContainsKey(key));
 
         private static bool HidesGenreAliases(string category) =>
             category == "local" || category == "location" || category == "talk" ||
@@ -273,7 +314,8 @@ namespace MediaBrowser.Plugins.TuneIn
         {
             if (parent.Request == null || child.Request == null || parent.Category != child.Category
                 || parent.SelectionId != child.SelectionId || parent.ContentCategory != child.ContentCategory
-                || parent.MusicSelectionId != child.MusicSelectionId || parent.TopicBranchKey != child.TopicBranchKey)
+                || parent.MusicSelectionId != child.MusicSelectionId || parent.TopicBranchKey != child.TopicBranchKey
+                || parent.MusicSubgenre != child.MusicSubgenre)
                 return false;
             var current = CatalogueRequest(snapshot, parent);
             var next = CatalogueRequest(snapshot, child);
@@ -311,6 +353,12 @@ namespace MediaBrowser.Plugins.TuneIn
                 if (PodcastPaginationIds.TryGetValue(from, out var podcastCategory)) return to == podcastCategory;
                 return CanonicalPaginationIds.TryGetValue(from, out var canonicalTopic) && to == canonicalTopic;
             }
+            if (entry.Category == "music" && (currentFilter == "p:topic" || filter == "p:topic"))
+            {
+                if (currentFilter != "p:topic" || filter != currentFilter) return false;
+                if (MusicTopicPaginationIds.TryGetValue(from, out var musicCategory)) return to == musicCategory;
+                return CanonicalPaginationIds.TryGetValue(from, out var canonicalTopic) && to == canonicalTopic;
+            }
             if (CanonicalPaginationIds.TryGetValue(from, out var canonical)) return canonical == to;
             // TuneIn pages a genre's More Stations/Shows under that genre's own category ID; refuse IDs owned by another genre.
             var languageSuffix = entry.Category == "language" && entry.SelectionId != null ? ":" + entry.SelectionId : "";
@@ -320,6 +368,13 @@ namespace MediaBrowser.Plugins.TuneIn
                     || entry.Category == "language" && ConfigurationSnapshot.ValidId(filter, "language")
                         && filter == currentFilter);
         }
+
+        // Observed music topic continuations; unknown topic transitions remain incomplete.
+        private static readonly Dictionary<string, string> MusicTopicPaginationIds = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["g403"] = "c100002503", ["g2757"] = "c100002501",
+            ["g2758"] = "c100002502", ["g2804"] = "c100000947"
+        };
 
         // Observed TuneIn podcast topic continuations; unknown topic transitions remain incomplete.
         private static readonly Dictionary<string, string> PodcastPaginationIds = new Dictionary<string, string>(StringComparer.Ordinal)

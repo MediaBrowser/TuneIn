@@ -1,5 +1,6 @@
 using MediaBrowser.Common;
 using MediaBrowser.Common.Net;
+using MediaBrowser.Plugins.TuneIn.Configuration;
 using System;
 using System.IO;
 using System.Threading;
@@ -18,7 +19,10 @@ namespace MediaBrowser.Plugins.TuneIn
     internal static class TuneInRequests
     {
         private static readonly object Gate = new object();
-        internal static readonly TuneInRequestPacer Pacer = new TuneInRequestPacer();
+        internal static readonly TuneInRequestPacer Pacer = new TuneInRequestPacer(
+            catalogueLimit: () => Plugin.Instance?.Configuration?.MaximumSimultaneousCatalogRequests
+                ?? PluginConfiguration.DefaultSimultaneousCatalogRequests,
+            forbiddenCooldownEnabled: () => Plugin.Instance?.Configuration?.EnableForbiddenRetries == true);
         private static TuneInDirectory directory;
 
         internal static TuneInDirectory Directory(IHttpClient client, IApplicationHost host)
@@ -34,18 +38,22 @@ namespace MediaBrowser.Plugins.TuneIn
                     {
                         Url = outbound.Url, CancellationToken = operationToken, ThrowOnErrorResponse = false, BufferContent = false
                     }, "GET"), Plugin.Instance.Configuration.ApiRequestIntervalSeconds, token,
-                        TimeSpan.FromSeconds(90), timings).ConfigureAwait(false);
+                        TimeSpan.FromSeconds(90), timings,
+                        timings != null && Plugin.Instance.Configuration.CaptureCatalogErrorResponse,
+                        outbound.Parameters.Values, outbound.Url).ConfigureAwait(false);
                 }));
         }
 
         internal static async Task<XDocument> ReadCatalogAsync(TuneInRequestPacer pacer,
             Func<CancellationToken, Task<HttpResponseInfo>> send, int interval, CancellationToken token,
-            TimeSpan responseTimeout, TuneInRefreshTimings timings = null)
+            TimeSpan responseTimeout, TuneInRefreshTimings timings = null, bool captureError = false,
+            System.Collections.Generic.IEnumerable<string> sensitiveValues = null, string diagnosticUrl = null)
         {
             using (var deadline = new CancellationTokenSource())
             using (var operation = CancellationTokenSource.CreateLinkedTokenSource(token, deadline.Token))
             using (var memory = new MemoryStream())
             {
+                var captureGeneration = captureError ? TuneInResponseDiagnostics.BeginCapture() : 0;
                 var started = false;
                 var expired = false;
                 var registration = deadline.Token.Register(() =>
@@ -83,11 +91,20 @@ namespace MediaBrowser.Plugins.TuneIn
                             result.Dispose();
                             throw;
                         }
-                    }, interval, token, catalogueRequest: true, timings: timings).ConfigureAwait(false))
+                    }, interval, token, catalogueRequest: true, timings: timings, responseHandler: async result =>
+                    {
+                        if ((int)result.StatusCode == 200) return;
+                        deadline.CancelAfter(Timeout.Infinite);
+                        if (captureError)
+                            await TuneInResponseDiagnostics.CaptureAsync(result, sensitiveValues, token, captureGeneration, diagnosticUrl,
+                                timings == null ? (int?)null : Volatile.Read(ref timings.ForbiddenRetries)).ConfigureAwait(false);
+                    }).ConfigureAwait(false))
                     {
                         operation.Token.ThrowIfCancellationRequested();
                         if ((int)response.StatusCode != 200)
+                        {
                             throw new TuneInProviderResponseException((int)response.StatusCode);
+                        }
                         return TuneInDirectory.ParseCatalogue(memory.ToArray());
                     }
                 }

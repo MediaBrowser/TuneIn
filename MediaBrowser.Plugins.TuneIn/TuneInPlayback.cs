@@ -140,6 +140,7 @@ namespace MediaBrowser.Plugins.TuneIn
                     : entry.StationId;
                 var request = new DirectoryRequest { Method = "Tune.ashx" };
                 request.Parameters["id"] = stationId;
+                if (entry.PodcastShow) request.Parameters["sid"] = entry.StationId;
                 request.Parameters["partnerid"] = "uD1X52pA";
                 request.Parameters["formats"] = "mp3,aac";
                 if (entry.Category == "presets") request.Parameters["username"] = snapshot.Value.Username;

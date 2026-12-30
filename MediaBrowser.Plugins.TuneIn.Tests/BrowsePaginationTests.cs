@@ -274,6 +274,43 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             Assert.Equal(2, calls);
         }
 
+        [Theory]
+        [InlineData("g403", "c100002503", "26", "p:topic", true)]
+        [InlineData("g2757", "c100002501", "26", "p:topic", true)]
+        [InlineData("g2758", "c100002502", "26", "p:topic", true)]
+        [InlineData("g2804", "c100000947", "26", "p:topic", true)]
+        [InlineData("g22", "c57954", "26", "p:topic", true)]
+        [InlineData("g403", "c100002501", "26", "p:topic", false)]
+        [InlineData("g403", "c100001234", "26", "p:topic", false)]
+        [InlineData("g9999", "c100002503", "26", "p:topic", false)]
+        [InlineData("g403", "c100002503", "0", "p:topic", false)]
+        [InlineData("g403", "c100002503", "26", "s", false)]
+        [InlineData("g403", "c100002503", "26", "p:topic", false, "p")]
+        public async Task MusicTopicPaginationAcceptsOnlyObservedMappings(
+            string source, string destination, string offset, string filter, bool allowed, string currentFilter = "p:topic")
+        {
+            var config = new PluginConfiguration { SchemaVersion = 1, ConfigurationCompleted = true, EnableMusic = true };
+            var directory = new TuneInDirectory(() => config, (request, token) =>
+                Task.FromResult(XDocument.Parse("<opml><body>"
+                    + $"<outline type='link' key='nextShows' text='More' URL='https://opml.radiotime.com/Browse.ashx?offset={offset}&amp;id={destination}&amp;filter={filter}'/>"
+                    + "</body></opml>")));
+            var snapshot = directory.Snapshot();
+            var parent = new NavigationEntry
+            {
+                Category = "music",
+                Request = DirectoryRequest.ParseLink("https://opml.radiotime.com/Browse.ashx?id=" + source + "&filter=" + currentFilter)
+            };
+            var channel = new TuneInChannel(directory);
+            var items = (await channel.GetChannelItems(new InternalChannelItemQuery
+            {
+                FolderId = directory.Register(snapshot, parent)
+            }, CancellationToken.None)).Items;
+            if (!allowed) { Assert.Empty(items); return; }
+            var child = directory.Resolve(snapshot, Assert.Single(items).Id);
+            Assert.True(TuneInBrowsing.IsForwardPage(snapshot, parent, child));
+            Assert.False(TuneInBrowsing.IsForwardPage(snapshot, child, child));
+        }
+
         [Fact]
         public async Task PodcastShowLinksAndContinuationPagesAreTraversedTogether()
         {

@@ -11,6 +11,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Web;
 using System.Xml;
+using EmbyHttpException = MediaBrowser.Model.Net.HttpException;
 
 namespace MediaBrowser.Plugins.TuneIn
 {
@@ -45,6 +46,9 @@ namespace MediaBrowser.Plugins.TuneIn
         [DataMember(Order = 6)] public bool Busy { get; set; }
         [DataMember(Order = 7)] public string ErrorCode { get; set; }
         [DataMember(Order = 8)] public string CurrentCategory { get; set; }
+        [DataMember(Order = 9, EmitDefaultValue = false)] public int EmbyHttpExceptionCount { get; set; }
+        [DataMember(Order = 10, EmitDefaultValue = false)] public bool? EmbyHttpIsTimedOut { get; set; }
+        [DataMember(Order = 11, EmitDefaultValue = false)] public int? EmbyHttpStatusCode { get; set; }
     }
 
     [DataContract]
@@ -55,8 +59,11 @@ namespace MediaBrowser.Plugins.TuneIn
         [DataMember] public int? MaxStationCount { get; set; }
         [DataMember] public int TraversalDepthLimit { get; set; }
         [DataMember] public int ApiRequestIntervalSeconds { get; set; }
+        [DataMember] public int MaximumSimultaneousCatalogRequests { get; set; }
         [DataMember] public int MaximumRateLimitWaitMinutes { get; set; }
         [DataMember] public int MaximumConsecutiveRateLimitRetries { get; set; }
+        [DataMember] public bool EnableForbiddenRetries { get; set; }
+        [DataMember] public int MaximumForbiddenRetries { get; set; }
         [DataMember] public bool AllowPartialCatalogImport { get; set; }
         [DataMember] public bool EnableDiscoveryProgressiveImport { get; set; }
         [DataMember] public int ProgressiveFirstEntries { get; set; }
@@ -70,7 +77,9 @@ namespace MediaBrowser.Plugins.TuneIn
             DiscoveryDeadlineHours = c.DiscoveryDeadlineHours, ImportDeadlineHours = c.ImportDeadlineHours,
             MaxStationCount = c.MaxStationCount, TraversalDepthLimit = c.TraversalDepthLimit,
             ApiRequestIntervalSeconds = c.ApiRequestIntervalSeconds, MaximumRateLimitWaitMinutes = c.MaximumRateLimitWaitMinutes,
+            MaximumSimultaneousCatalogRequests = c.MaximumSimultaneousCatalogRequests,
             MaximumConsecutiveRateLimitRetries = c.MaximumConsecutiveRateLimitRetries,
+            EnableForbiddenRetries = c.EnableForbiddenRetries, MaximumForbiddenRetries = c.MaximumForbiddenRetries,
             AllowPartialCatalogImport = c.AllowPartialCatalogImport, EnableDiscoveryProgressiveImport = c.EnableDiscoveryProgressiveImport,
             ProgressiveFirstEntries = c.ProgressiveFirstEntries, ProgressiveMinimumNewEntries = c.ProgressiveMinimumNewEntries,
             ProgressiveMinimumGrowthPercent = c.ProgressiveMinimumGrowthPercent,
@@ -134,6 +143,9 @@ namespace MediaBrowser.Plugins.TuneIn
         private int totalExamples, omittedFields;
         private int importAttempts, importLevel;
         private bool importRestricted, importVerified;
+        private int embyHttpExceptionCount;
+        private bool? embyHttpIsTimedOut;
+        private int? embyHttpStatusCode;
 
         internal void Begin(PluginConfiguration configuration, string category = null)
         {
@@ -147,6 +159,26 @@ namespace MediaBrowser.Plugins.TuneIn
                 totalExamples = omittedFields = 0;
                 importAttempts = importLevel = 0;
                 importRestricted = importVerified = false;
+                embyHttpExceptionCount = 0;
+                embyHttpIsTimedOut = null;
+                embyHttpStatusCode = null;
+            }
+        }
+
+        internal void RecordEmbyHttpException(Exception error)
+        {
+            for (var depth = 0; error != null && depth < 16; depth++, error = error.InnerException)
+            {
+                if (!(error is EmbyHttpException httpError)) continue;
+                var code = httpError.StatusCode.HasValue ? (int?)httpError.StatusCode.Value : null;
+                lock (gate)
+                {
+                    if (runId == null) return;
+                    if (embyHttpExceptionCount < int.MaxValue) embyHttpExceptionCount++;
+                    embyHttpIsTimedOut = httpError.IsTimedOut;
+                    embyHttpStatusCode = code >= 100 && code <= 599 ? code : null;
+                }
+                return;
             }
         }
 
@@ -195,7 +227,10 @@ namespace MediaBrowser.Plugins.TuneIn
                     Phase = status.Phase == "Discovering" ? "discovery" : status.Phase == "Importing" ? "import"
                         : busy ? "preparing_or_recovering" : "finished",
                     StartedUtc = status.StartedUtc, FinishedUtc = status.FinishedUtc, Busy = busy,
-                    ErrorCode = TuneInDiagnosticFormat.Error(status.ErrorCode)
+                    ErrorCode = TuneInDiagnosticFormat.Error(status.ErrorCode),
+                    EmbyHttpExceptionCount = embyHttpExceptionCount,
+                    EmbyHttpIsTimedOut = embyHttpIsTimedOut,
+                    EmbyHttpStatusCode = embyHttpStatusCode
                 };
         }
 
@@ -243,7 +278,7 @@ namespace MediaBrowser.Plugins.TuneIn
         private static readonly string[] Categories = { "local", "music", "language", "location", "talk", "sports", "podcast", "presets", "all" };
         private static readonly string[] States = { "NeverRun", "Running", "Completed", "Partial", "Limited", "Error", "Cancelled", "TimedOut", "Blocked", "BaselineRequired" };
         private static readonly string[] Errors = { "Cancelled", "TimedOut", "InvalidDataException", "InvalidOperationException",
-            "IOException", "HttpRequestException", "TuneInProviderResponseException", "TimeoutException", "OperationCanceledException", "XmlException" };
+            "IOException", "HttpException", "HttpRequestException", "TuneInProviderResponseException", "TimeoutException", "OperationCanceledException", "XmlException" };
         private static readonly Regex RepositoryPattern = new Regex(@"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}\z");
         private static readonly Regex Alphabet = new Regex(@"\A[sp]:~[\p{L}\p{Nd}#](?::(?:l[1-9][0-9]{0,9}|country))?\z");
         internal static string Category(string value) => value == null ? "all" : Categories.Contains(value) ? value : "unknown";

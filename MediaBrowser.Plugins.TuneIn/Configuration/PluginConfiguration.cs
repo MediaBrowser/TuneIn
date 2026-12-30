@@ -12,6 +12,9 @@ namespace MediaBrowser.Plugins.TuneIn.Configuration
     {
         internal const int MinApiRequestIntervalSeconds = 1;
         internal const int MaxApiRequestIntervalSeconds = 30;
+        internal const int MinSimultaneousCatalogRequests = 1;
+        internal const int MaxSimultaneousCatalogRequests = 4;
+        internal const int DefaultSimultaneousCatalogRequests = 2;
         internal const int MinDiscoveryDeadlineHours = 2;
         internal const int MaxDiscoveryDeadlineHours = 48;
         internal const int MinImportDeadlineHours = 1;
@@ -26,17 +29,22 @@ namespace MediaBrowser.Plugins.TuneIn.Configuration
         public String LatLon { get; set; }
         public string NavigationSecret { get; set; } = CreateSecret();
         public int ApiRequestIntervalSeconds { get; set; } = 3;
+        public int MaximumSimultaneousCatalogRequests { get; set; } = DefaultSimultaneousCatalogRequests;
         public int MaximumRateLimitWaitMinutes { get; set; } = 15;
         public int MaximumConsecutiveRateLimitRetries { get; set; } = 6;
+        public bool EnableForbiddenRetries { get; set; } = true;
+        public int MaximumForbiddenRetries { get; set; } = 10;
         public int DiscoveryDeadlineHours { get; set; } = 12;
         public int ImportDeadlineHours { get; set; } = 24;
-        public int? MaxStationCount { get; set; } = 500;
+        public int? MaxStationCount { get; set; } = 1000;
         public int TraversalDepthLimit { get; set; } = DefaultTraversalDepthLimit;
         public bool EnableCatalogIdentityDiagnostics { get; set; }
+        public bool CaptureCatalogErrorResponse { get; set; }
         public bool VerifyStoredLibraryAfterImport { get; set; }
         public int StoredLibraryObservationSeconds { get; set; } = 90;
         public string DiagnosticsIssueRepository { get; set; }
         public bool HideRegionalGenres { get; set; } = true;
+        public bool IncludeMusicSubgenres { get; set; } = true;
         public bool AllowPartialCatalogImport { get; set; } = true;
         public bool EnableDiscoveryProgressiveImport { get; set; }
         public int DiscoveryImportRiskVersion { get; set; }
