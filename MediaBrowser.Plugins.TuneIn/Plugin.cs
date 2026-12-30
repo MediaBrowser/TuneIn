@@ -15,12 +15,35 @@ namespace MediaBrowser.Plugins.TuneIn
     /// </summary>
     public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages, IHasThumbImage
     {
+        internal const int DiscoveryImportRiskVersion = 2;
         private readonly object configurationGate = new object();
         
         public Plugin(IApplicationPaths applicationPaths, IXmlSerializer xmlSerializer)
             : base(applicationPaths, xmlSerializer)
         {
+            SettingsLock = new TuneInSettingsLockStore(string.IsNullOrEmpty(applicationPaths.DataPath)
+                ? null : Path.Combine(applicationPaths.DataPath, "tunein-fork-settings-lock.xml"),
+                () => Configuration.SettingsSaved);
+            var artworkRoot = string.IsNullOrEmpty(applicationPaths.PluginConfigurationsPath)
+                ? null : Path.Combine(applicationPaths.PluginConfigurationsPath, "TuneInArtwork");
+            TuneInCategoryArtwork.GenreFolder = artworkRoot == null ? null : Path.Combine(artworkRoot, "genres");
+            TuneInCategoryArtwork.LanguageFolder = artworkRoot == null ? null : Path.Combine(artworkRoot, "languages");
+            TuneInCategoryArtwork.LocationFolder = artworkRoot == null ? null : Path.Combine(artworkRoot, "locations");
+            TuneInCategoryArtwork.CategoryFolder = artworkRoot == null ? null : Path.Combine(artworkRoot, "categories");
+            TuneInRefreshService.ArtworkStatusCache.Invalidate();
+            ArtworkRoot = artworkRoot;
+            if (artworkRoot != null)
+                foreach (var scope in TuneInCategoryArtwork.Scopes) TuneInArtworkInstall.Recover(artworkRoot, scope);
             Instance = this;
+        }
+
+        internal TuneInSettingsLockStore SettingsLock { get; }
+        internal string ArtworkRoot { get; }
+
+        internal TuneInSettingsLock LockSettingsOnPanelOpen()
+        {
+            lock (configurationGate)
+                return SettingsLock.OnPanelOpen(Configuration.SettingsSaved);
         }
 
         public IEnumerable<PluginPageInfo> GetPages()
@@ -30,7 +53,13 @@ namespace MediaBrowser.Plugins.TuneIn
                 new PluginPageInfo
                 {
                     Name = "tunein",
-                    EmbeddedResourcePath = GetType().Namespace + ".Configuration.configPage.html"
+                    DisplayName = "TuneIn",
+                    EmbeddedResourcePath = GetType().Namespace + ".Configuration.configPage.html",
+                    IsMainConfigPage = true,
+                    EnableInMainMenu = true,
+                    EnableInUserMenu = false,
+                    MenuSection = "advanced",
+                    MenuIcon = "radio"
                 },
                 new PluginPageInfo
                 {
@@ -46,10 +75,112 @@ namespace MediaBrowser.Plugins.TuneIn
             ConfigurationSnapshot.Validate(value);
             lock (configurationGate)
             {
-                // The signing key is server-owned; clients cannot replace it when saving settings.
+                // These values are server-owned; clients cannot replace them when saving settings.
                 value.NavigationSecret = Configuration.NavigationSecret;
+                value.HasStartedCatalogRefresh = Configuration.HasStartedCatalogRefresh;
+                value.SkipOptionalStartupChecks = Configuration.SkipOptionalStartupChecks;
+                TuneInRefreshService.UpdateConfiguration(() =>
+                {
+                    var accepted = ApplyDiscoveryRiskAcceptance(Configuration, value, DateTime.UtcNow);
+                    SettingsLock.SaveConfiguration(() =>
+                    {
+                        var previousSaved = value.SettingsSaved;
+                        value.SettingsSaved = true;
+                        try { base.UpdateConfiguration(value); }
+                        catch
+                        {
+                            value.SettingsSaved = previousSaved;
+                            throw;
+                        }
+                        discoveryRiskToken = null;
+                        if (accepted) TuneInRefreshService.LogDiscoveryRiskAcceptance();
+                        TuneInPlayback.CancelChangedScopes();
+                    });
+                });
+            }
+        }
+
+        private string discoveryRiskToken;
+        private DateTime discoveryRiskTokenExpiresUtc;
+
+        internal string AcknowledgeDiscoveryRisk(int version, bool accepted, TuneInRefresh refresh)
+        {
+            if (!accepted || version != DiscoveryImportRiskVersion)
+                throw new InvalidOperationException("Accept the current experimental discovery import risk notice.");
+            lock (configurationGate)
+            {
+                string token = null;
+                refresh.WithIdleSettings(() => SettingsLock.WithUnlockedSettings(() =>
+                {
+                    token = Guid.NewGuid().ToString("N");
+                    discoveryRiskToken = token;
+                    discoveryRiskTokenExpiresUtc = DateTime.UtcNow.AddMinutes(10);
+                }));
+                return token;
+            }
+        }
+
+        private bool ApplyDiscoveryRiskAcceptance(PluginConfiguration previous, PluginConfiguration value, DateTime now)
+        {
+            var token = value.DiscoveryImportRiskToken;
+            value.DiscoveryImportRiskToken = null;
+            var alreadyAccepted = previous.EnableDiscoveryProgressiveImport
+                && previous.DiscoveryImportRiskVersion == DiscoveryImportRiskVersion
+                && previous.DiscoveryImportRiskAcceptedUtc.HasValue;
+            if (!value.EnableDiscoveryProgressiveImport)
+            {
+                value.DiscoveryImportRiskVersion = 0;
+                value.DiscoveryImportRiskAcceptedUtc = null;
+                return false;
+            }
+            if (alreadyAccepted)
+            {
+                value.DiscoveryImportRiskVersion = previous.DiscoveryImportRiskVersion;
+                value.DiscoveryImportRiskAcceptedUtc = previous.DiscoveryImportRiskAcceptedUtc;
+                return false;
+            }
+            if (string.IsNullOrEmpty(token) || token != discoveryRiskToken || now >= discoveryRiskTokenExpiresUtc)
+                throw new InvalidOperationException("Accept the experimental discovery import risk notice before enabling it.");
+            value.DiscoveryImportRiskVersion = DiscoveryImportRiskVersion;
+            value.DiscoveryImportRiskAcceptedUtc = now;
+            return true;
+        }
+
+        internal void MarkCatalogRefreshStarted()
+        {
+            lock (configurationGate)
+            {
+                if (Configuration.HasStartedCatalogRefresh) return;
+                var value = Configuration;
+                value.HasStartedCatalogRefresh = true;
+                // Persist server-owned history without resetting active refresh state or requiring unlocked settings.
                 base.UpdateConfiguration(value);
-                TuneInPlayback.CancelChangedScopes();
+            }
+        }
+
+        internal void SetOptionalStartupChecks(bool skip, TuneInRefresh refresh)
+        {
+            lock (configurationGate)
+            {
+                refresh.SetSettingsLock(() =>
+                {
+                    var value = Configuration;
+                    if (skip && !(value.SchemaVersion == 1 && value.ConfigurationCompleted && value.SettingsSaved
+                        && refresh.Status().HasSuccessfulCategoryRefresh))
+                        throw new InvalidOperationException("Save complete settings and finish a successful category refresh before skipping optional checks.");
+                    SettingsLock.WithUnlockedSettings(() =>
+                    {
+                        var previous = value.SkipOptionalStartupChecks;
+                        value.SkipOptionalStartupChecks = skip;
+                        try { base.UpdateConfiguration(value); }
+                        catch
+                        {
+                            value.SkipOptionalStartupChecks = previous;
+                            throw;
+                        }
+                    });
+                    return true;
+                });
             }
         }
 
@@ -80,11 +211,7 @@ namespace MediaBrowser.Plugins.TuneIn
             }
         }
 
-        public Stream GetThumbImage()
-        {
-            var type = GetType();
-            return type.Assembly.GetManifestResourceStream(type.Namespace + ".Images.tunein-library.png");
-        }
+        public Stream GetThumbImage() => TuneInCategoryArtwork.Open(TuneInCategoryArtwork.ChannelArtwork);
 
         public ImageFormat ThumbImageFormat
         {

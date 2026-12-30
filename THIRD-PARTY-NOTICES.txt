@@ -1,0 +1,25 @@
+TuneIn for Emby - license and third-party notices
+
+TuneIn plugin
+-------------
+Based on MediaBrowser/TuneIn: https://github.com/MediaBrowser/TuneIn
+Copyright (c) Media Browser http://mediabrowser.tv
+License: MIT; see LICENSE.md for the complete license.
+
+External runtime components
+---------------------------
+Emby assemblies, System.Memory dependencies, and FFmpeg executables are not
+included in this release package. Their licenses remain applicable to those
+separately supplied components. Do not copy dependency DLLs into Emby's plugin
+folder. FFmpeg handoff playback uses Emby's configured executable.
+
+Distribution
+------------
+The ZIP includes LICENSE.md and THIRD-PARTY-NOTICES.txt. The standalone DLL
+also embeds both documents as resources:
+MediaBrowser.Plugins.TuneIn.Licenses.MIT.txt
+MediaBrowser.Plugins.TuneIn.Licenses.ThirdPartyNotices.txt
+
+Preserve these notices and licenses when redistributing the plugin.
+These documents do not grant rights to third-party trademarks or source data
+and do not constitute Emby catalog approval.

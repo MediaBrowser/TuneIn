@@ -13,6 +13,8 @@
     <None Remove="Images\primary.png" />
     <None Remove="Images\thumb.png" />
     <None Remove="Images\tunein-library.png" />
+    <None Remove="Images\tunein-panel.png" />
+    <None Remove="Images\tunein-poweredby.png" />
     <None Remove="Images\tunein-bylanguage.png" />
     <None Remove="Images\tunein-bylocation.png" />
     <None Remove="Images\tunein-localradio.png" />
@@ -24,12 +26,16 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="..\LICENSE.md" LogicalName="MediaBrowser.Plugins.TuneIn.Licenses.MIT.txt" />
+    <EmbeddedResource Include="..\THIRD-PARTY-NOTICES.txt" LogicalName="MediaBrowser.Plugins.TuneIn.Licenses.ThirdPartyNotices.txt" />
     <EmbeddedResource Include="Configuration\configPage.html" />
     <EmbeddedResource Include="Configuration\configPage.js" />
     <EmbeddedResource Include="Images\backdrop.png" />
     <EmbeddedResource Include="Images\primary.png" />
     <EmbeddedResource Include="Images\thumb.png" />
     <EmbeddedResource Include="Images\tunein-library.png" />
+    <EmbeddedResource Include="Images\tunein-panel.png" />
+    <EmbeddedResource Include="Images\tunein-poweredby.png" />
     <EmbeddedResource Include="Images\tunein-bylanguage.png" />
     <EmbeddedResource Include="Images\tunein-bylocation.png" />
     <EmbeddedResource Include="Images\tunein-localradio.png" />

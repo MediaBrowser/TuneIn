@@ -1,49 +1,1703 @@
 ﻿<div is="emby-scroller" class="view flex flex-direction-column scrollFrameY flex-grow" data-horizontal="false" data-forcescrollbar="true" data-centerfocus="true" data-bindheader="true" data-controller="__plugin/tuneinjs" data-title="TuneIn">
-    <div class="scrollSlider flex-grow flex-direction-column padded-left padded-left-page padded-right padded-top-page padded-bottom-page settingsContainer">
+    <style>
+        [data-controller="__plugin/tuneinjs"] {
+            --tunein-neutral-surface: color-mix(in srgb, currentColor 7%,
+                hsl(var(--card-background-hue, 0) var(--card-background-saturation, 0%)
+                    var(--card-background-lightness, 50%) / var(--card-background-alpha, 0)));
+            --tunein-neutral-border: color-mix(in srgb, currentColor 17%, transparent);
+        }
+        .tuneInScreenReaderOnly {
+            position: absolute;
+            width: 1px;
+            height: 1px;
+            padding: 0;
+            margin: -1px;
+            overflow: hidden;
+            clip: rect(0, 0, 0, 0);
+            white-space: nowrap;
+            border: 0;
+        }
+        .tuneInLoginRow {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+            gap: 1em;
+        }
+        .artworkStorageHeader:not(:empty) {
+            display: inline-block;
+            padding: .2em .45em;
+            border: 1px solid #806000;
+            border-radius: .25em;
+            background: #ffe9ad;
+            color: #382600;
+            font-size: .85em;
+        }
+        .loginFields {
+            min-inline-size: 0;
+            border: 1px solid var(--tunein-neutral-border);
+            border-radius: .35em;
+            margin: 0 0 1em;
+            padding: .8em 1em;
+        }
+        .tuneInAdvancedSettings {
+            border: 2px solid #d9822b;
+            border-radius: .5em;
+            background: color-mix(in srgb, #d9822b 14%, hsl(var(--background-hue, 0), var(--background-saturation, 0%), var(--background-lightness, 50%)));
+            padding: 1em;
+            margin-block: 1em;
+        }
+        .tuneInAdvancedSettings > summary {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 0 .4em;
+            cursor: pointer;
+            font-weight: 600;
+            min-block-size: 44px;
+            list-style: none;
+        }
+        .tuneInAdvancedSettings > summary::-webkit-details-marker {
+            display: none;
+        }
+        .tuneInAdvancedSettings > summary::before {
+            content: '\25b6';
+            font-size: .75em;
+        }
+        .tuneInAdvancedSettings[open] > summary::before {
+            content: '\25bc';
+        }
+        .tuneInAdvancedSettings[open] > summary {
+            margin-block-end: 1em;
+        }
+        .tuneInAdvancedGuideLink, .tuneInGuideLink {
+            display: inline-flex;
+            align-items: center;
+            min-block-size: 44px;
+            margin-inline-start: auto;
+            font-weight: normal;
+            font-size: 1rem;
+            line-height: normal;
+            color: inherit;
+            text-decoration: underline;
+        }
+        .tuneInAdvancedGuideLink:visited, .tuneInGuideLink:visited {
+            color: inherit;
+        }
+        .tuneInAdvancedGuideLink:focus-visible, .tuneInGuideLink:focus-visible {
+            outline: 2px solid currentColor;
+            outline-offset: 2px;
+        }
+        .tuneInGuideSummary {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 0 .4em;
+            list-style: none;
+        }
+        .tuneInGuideSummary::-webkit-details-marker { display: none; }
+        .tuneInGuideSummary::before { content: '\25b6'; font-size: .75em; }
+        details[open] > .tuneInGuideSummary::before { content: '\25bc'; }
+        .tuneInLibraryRefreshHeading {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 0 .4em;
+        }
+        .tuneInRecoveryDialog.tuneInAdvancedGuide, .tuneInRecoveryDialog.tuneInGuideDialog {
+            box-sizing: border-box;
+            inline-size: 68rem;
+            max-inline-size: calc(100vw - 3rem);
+            max-block-size: calc(100vh - 3rem);
+            overflow-y: auto;
+            overflow-wrap: anywhere;
+        }
+        .tuneInAdvancedGuide dt {
+            font-weight: 600;
+            margin-block-start: 1em;
+        }
+        .tuneInAdvancedGuide dd {
+            margin-inline-start: 0;
+        }
+        .tuneInAdvancedGuide .tuneInImportDeadlineWarning {
+            padding: .1em .3em;
+            border-radius: .2em;
+            background: color-mix(in srgb, #d9822b 25%, transparent);
+        }
+        .tuneInAdvancedGuide dd .tuneInDiscoveryBackupWarning {
+            margin-inline-start: 1.25em;
+        }
+        .tuneInLoginRow > div {
+            min-width: 0;
+        }
+        .tuneInLoginRow input[type="text"],
+        .tuneInLoginRow .emby-select-wrapper,
+        .tuneInLoginRow .localSource:not(.emby-select),
+        .tuneInAdvancedSettings input[type="number"] {
+            box-sizing: border-box;
+            padding: .3em .45em;
+            border: 1px solid currentColor;
+            border-radius: .2em;
+            color: inherit;
+            background: hsla(var(--input-background-hue, 0), var(--input-background-saturation, 0%),
+                var(--input-background-lightness, 100%), var(--button-background-alpha, 1));
+        }
+        .tuneInLoginRow input[type="text"],
+        .tuneInLoginRow .emby-select-wrapper,
+        .tuneInLoginRow .localSource:not(.emby-select) {
+            display: block;
+            inline-size: 100%;
+            block-size: 2.75rem;
+        }
+        .tuneInLoginRow .emby-select-wrapper {
+            padding: 0;
+        }
+        .tuneInLoginRow .emby-select-wrapper:focus-within {
+            outline: 2px solid currentColor;
+            outline-offset: 2px;
+        }
+        .tuneInLoginRow .emby-select-wrapper .localSource {
+            border: 0;
+            background: transparent;
+            padding-inline-start: .45em;
+            padding-inline-end: 3.6ch;
+        }
+        .tuneInLoginRow .selectLabelText:empty {
+            display: none;
+        }
+        .tuneInLoginRow input[type="text"] {
+            font: inherit;
+        }
+        .tuneInLockToggle {
+            position: relative;
+            display: inline-flex;
+            align-items: center;
+            gap: .65em;
+            min-block-size: 2.75rem;
+            cursor: pointer;
+        }
+        .tuneInLockToggle .settingsLocked {
+            position: absolute;
+            opacity: 0;
+        }
+        .tuneInLockTrack {
+            display: flex;
+            align-items: center;
+            box-sizing: border-box;
+            inline-size: 2.5em;
+            block-size: 1.4em;
+            flex: none;
+            padding-inline: .15em;
+            border: 2px solid currentColor;
+            border-radius: 1em;
+        }
+        .tuneInLockTrack::before {
+            content: '';
+            inline-size: .85em;
+            block-size: .85em;
+            border-radius: 50%;
+            background: currentColor;
+        }
+        .settingsLocked:checked + .tuneInLockTrack {
+            justify-content: flex-end;
+        }
+        .settingsLocked:focus-visible + .tuneInLockTrack {
+            outline: 2px solid currentColor;
+            outline-offset: 3px;
+        }
+        .settingsLocked:disabled + .tuneInLockTrack {
+            opacity: .6;
+        }
+        .settingsLockCaption {
+            font-weight: 600;
+        }
+        .settingsLockState[data-lock-state="locked"] {
+            color: color-mix(in srgb, #23813e 58%, currentColor);
+        }
+        .settingsLockState[data-lock-state="unlocked"] {
+            color: color-mix(in srgb, #c23e46 58%, currentColor);
+        }
+        .settingsLockStatus:empty {
+            margin: 0;
+        }
+        @media (forced-colors: active) {
+            .tuneInLockTrack::before {
+                forced-color-adjust: none;
+            }
+        }
+        .tuneInApiIntervalRow {
+            display: flex;
+            align-items: center;
+            flex-wrap: nowrap;
+            gap: .5em;
+            min-width: 0;
+        }
+        .tuneInApiIntervalRow label {
+            min-width: 0;
+        }
+        .tuneInApiIntervalRow input {
+            box-sizing: content-box;
+            inline-size: 6ch;
+            text-align: center;
+        }
+        .tuneInPodcastOrderRow {
+            display: flex;
+            align-items: center;
+            gap: .2em;
+            min-inline-size: 0;
+        }
+        .tuneInPodcastSelect {
+            position: relative;
+            flex: 0 1 16rem;
+            inline-size: 16rem;
+            min-inline-size: 0;
+        }
+        .tuneInPodcastSelect .emby-select-wrapper,
+        .tuneInPodcastSelect select {
+            box-sizing: border-box;
+            inline-size: 100%;
+        }
+        .tuneInPodcastSelect select {
+            border: 1px solid currentColor;
+            border-radius: .2em;
+            color: inherit;
+            background: hsla(var(--input-background-hue, 0), var(--input-background-saturation, 0%),
+                var(--input-background-lightness, 100%), var(--button-background-alpha, 1));
+        }
+        .tuneInPodcastSelect select:disabled {
+            border-color: currentColor !important;
+        }
+        .tuneInPodcastSelect select:focus-visible {
+            outline: 2px solid currentColor !important;
+            outline-offset: 2px;
+        }
+        .tuneInPodcastSelect .selectLabel:empty,
+        .tuneInPodcastSelect .selectLabelText:empty {
+            display: none;
+        }
+        .tuneInPodcastOrderRow > .tuneInHelp {
+            flex: none;
+        }
+        .tuneInPartialImportWarning {
+            margin: .7em 0 .7em 1.25em;
+            padding: .8em 1em;
+            border-inline-start: .25em solid #d9822b;
+            border-radius: .25em;
+            background: color-mix(in srgb, #d9822b 14%, transparent);
+        }
+        .tuneInRecoveryDialog {
+            --tunein-dialog-background: hsl(var(--background-hue, 0), var(--background-saturation, 0%), var(--background-lightness, 100%));
+            --tunein-dialog-text: hsl(var(--theme-text-color-hue, 0), var(--theme-text-color-saturation, 0%), var(--theme-text-color-lightness, 0%));
+            max-inline-size: min(28rem, calc(100% - 3rem));
+            border: 1px solid currentColor;
+            border-radius: .25em;
+            background-color: var(--tunein-dialog-background, Canvas);
+            color: var(--tunein-dialog-text, CanvasText);
+        }
+        .tuneInSelectorDeleteDialog::backdrop {
+            background: rgb(0 0 0 / .55);
+        }
+        .tuneInSelectorDeleteDialog h3 {
+            margin-block-start: 0;
+        }
+        .tuneInRecoveryActions {
+            display: flex;
+            flex-wrap: wrap;
+            gap: .5em;
+        }
+        .tuneInSection {
+            margin-block: 1em;
+        }
+        .tuneInWorkspace {
+            display: grid;
+            max-width: 80ch;
+            margin-inline: auto;
+        }
+        .tuneInPanelLayout {
+            min-width: 0;
+            width: 100%;
+        }
+        .tuneInReadiness {
+            min-width: 0;
+            margin-block: 0 1em;
+            padding: 1em;
+            border: 1px solid var(--tunein-neutral-border);
+            border-radius: .35em;
+            background: var(--tunein-neutral-surface);
+        }
+        .tuneInReadiness ul {
+            list-style: none;
+            padding: 0;
+        }
+        .tuneInReadiness li + li {
+            margin-block-start: .5em;
+        }
+        .tuneInReadiness label {
+            display: flex;
+            align-items: flex-start;
+            gap: .55em;
+        }
+        .tuneInReadiness input {
+            appearance: none;
+            flex: none;
+            width: 1.1em;
+            height: 1.1em;
+            margin: .25em 0 0;
+            border: 2px solid currentColor;
+            border-radius: .2em;
+            color: inherit;
+            opacity: 1;
+        }
+        .tuneInReadiness input:checked {
+            background: currentColor;
+        }
+        .tuneInReadiness input:checked::after {
+            content: "";
+            display: block;
+            width: .3em;
+            height: .55em;
+            margin: -.03em 0 0 .25em;
+            border: solid hsl(var(--background-hue, 0), var(--background-saturation, 0%), var(--background-lightness, 100%));
+            border-width: 0 2px 2px 0;
+            transform: rotate(45deg);
+        }
+        @media (forced-colors: active) {
+            .tuneInReadiness input { appearance: auto; }
+            .tuneInReadiness input:checked::after { content: none; }
+        }
+        @media (min-width: 80rem) {
+            .tuneInWorkspace:has(> .tuneInReadiness:not([hidden])) {
+                max-width: calc(80ch + 24rem + 1.5rem);
+                grid-template-columns: minmax(0, 80ch) minmax(16rem, 24rem);
+                align-items: start;
+                gap: 1.5rem;
+            }
+            .tuneInWorkspace > .tuneInReadiness:not([hidden]) {
+                grid-column: 2;
+                grid-row: 1;
+                position: sticky;
+                top: 0;
+                max-block-size: calc(100vh - 1rem);
+                overflow-y: auto;
+            }
+            .tuneInWorkspace > .tuneInPanelLayout {
+                grid-column: 1;
+                grid-row: 1;
+            }
+        }
+        [data-controller="__plugin/tuneinjs"] {
+            scroll-padding-block-start: calc(var(--tunein-header-height, 0px) + .25rem);
+        }
+        [data-controller="__plugin/tuneinjs"] > .scrollSlider {
+            /* Keep positioned Emby controls in the slider's scrolling coordinate space. */
+            position: relative;
+        }
+        .tuneInPinned {
+            position: relative;
+            top: 0;
+            z-index: 3;
+            overflow: visible;
+            background: hsl(var(--background-hue, 0), var(--background-saturation, 0%), var(--background-lightness, 100%));
+        }
+        .tuneInPinned[data-pinned="true"] {
+            position: sticky;
+        }
+        .tuneInPinned:focus-visible {
+            outline: 2px solid currentColor;
+            outline-offset: -2px;
+        }
+        .status[data-configuration-required="true"],
+        .status.stationDeletionNotice:not([hidden]) {
+            padding: .65em .85em;
+            border: 1px solid #b97820;
+            border-radius: .35em;
+            background: color-mix(in srgb, #b97820 20%, transparent);
+        }
+        [data-controller="__plugin/tuneinjs"] [data-error="true"]:not(:empty):not([hidden]),
+        [data-controller="__plugin/tuneinjs"] [role="alert"]:not(:empty):not([hidden]),
+        [data-controller="__plugin/tuneinjs"] .tuneInValidationError:not(:empty):not([hidden]),
+        [data-controller="__plugin/tuneinjs"] .tuneInDynamicNotice:not(:empty):not([hidden]) {
+            padding: .55em .75em;
+            border: 1px solid #8a6800;
+            border-radius: .25em;
+            background: #fff2a8;
+            color: #332900;
+        }
+        [data-controller="__plugin/tuneinjs"] .tuneInStationCounts [data-error="true"]:not(:empty):not([hidden]) {
+            display: inline-block;
+            padding: 0;
+            border: 0;
+            background: linear-gradient(transparent 45%, color-mix(in srgb, #ffe69b 40%, transparent) 45%);
+            color: inherit;
+        }
+        .tuneInSectionBox {
+            min-inline-size: 0;
+            border: 1px solid currentColor;
+            border-color: var(--tunein-neutral-border);
+            border-radius: .35em;
+            padding: .8em 1em;
+        }
+        .tuneInGlobalPanel, .tuneInNeutralPanel {
+            background: var(--tunein-neutral-surface);
+            border-radius: .35em;
+            padding: 0 1em;
+        }
+        .tuneInRefresh {
+            color: inherit;
+        }
+        .tuneInRefresh:not([open]) > .refreshSummary .refreshSummaryDetails {
+            display: none;
+        }
+        .tuneInGlobalPanel:has(> .tuneInGlobal[open]), .tuneInNeutralPanel[open] { padding-block-end: 1em; }
+        /* Expanded Settings, Station Filtering and Catalog Refresh panels use the theme surface; state colors show when collapsed. */
+        .tuneInGlobalPanel:has(> .tuneInGlobal[data-saved="true"]:not([open])), .tuneInRefresh[data-outcome="Completed"]:not([open]),
+        .tuneInRefreshCategories [data-outcome="Completed"], .tuneInRefreshCategories [data-outcome="Limited"] {
+            background: color-mix(in srgb, #38864c 17%, transparent);
+        }
+        .tuneInNeutralPanel[data-filtering-configured="true"]:not([open]) {
+            background: color-mix(in srgb, #38864c 17%, transparent);
+        }
+        .tuneInGlobalPanel {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) auto;
+            align-items: center;
+            column-gap: .6em;
+        }
+        .tuneInGlobal {
+            grid-column: 1 / -1;
+            margin: 0;
+        }
+        .tuneInPinned > .tuneInLockControls {
+            display: flex;
+            align-items: center;
+            justify-content: flex-end;
+            flex-wrap: wrap;
+            gap: .4em;
+            min-inline-size: 0;
+        }
+        .tuneInLockActions {
+            display: flex;
+            align-items: center;
+            gap: .4em;
+            margin-inline-start: auto;
+        }
+        .globalSummary, .settingsLockCaption {
+            overflow-wrap: anywhere;
+        }
+        .tuneInGlobalPanel > .tuneInPluginVersion {
+            grid-area: 1 / 2;
+            max-inline-size: 47vw;
+            overflow-wrap: anywhere;
+        }
+        @supports selector(details::details-content) {
+            .tuneInGlobal { display: contents; }
+            .globalSummary { grid-area: 1 / 1; }
+            .tuneInGlobal::details-content { grid-column: 1 / -1; }
+        }
+        .tuneInRefresh[data-outcome="Partial"]:not([open]), .tuneInRefreshCategories [data-outcome="Partial"] {
+            background: color-mix(in srgb, #bc6b19 17%, transparent);
+            outline: 2px solid #bc6b19;
+            outline-offset: -2px;
+        }
+        .tuneInRefresh[data-outcome="Error"]:not([open]), .tuneInRefreshCategories [data-outcome="Error"] {
+            background: color-mix(in srgb, #bf4141 17%, transparent);
+            outline: 2px solid #bf4141;
+            outline-offset: -2px;
+        }
+        .tuneInRefreshCategories li {
+            padding: .35em .55em;
+            border-radius: .25em;
+        }
+        .refreshDiagnosticsText { overflow-wrap: anywhere; }
+        .tuneInSection > summary {
+            cursor: pointer;
+            font-size: 1.15em;
+            font-weight: 600;
+            padding-block: .6em;
+        }
+        .tuneInSection > summary:focus-visible {
+            outline: 2px solid currentColor;
+            outline-offset: 2px;
+        }
+        .tuneInActivity {
+            display: inline-flex;
+            align-items: center;
+            gap: .4em;
+            margin-inline-start: .65em;
+            padding: .15em .45em;
+            border-radius: .3em;
+            color: #302100;
+            background-color: #fff0c2;
+            animation: tuneInActivityPulse 1.5s ease-in-out infinite;
+            font-size: .8em;
+            font-weight: normal;
+        }
+        .tuneInActivity[hidden] { display: none; }
+        .tuneInActivity::before {
+            content: '';
+            inline-size: .55em;
+            block-size: .55em;
+            flex: none;
+            border-radius: 50%;
+            background: currentColor;
+        }
+        @keyframes tuneInActivityPulse {
+            50% { background-color: #ffcb71; }
+        }
+        @media (prefers-reduced-motion: reduce) {
+            .tuneInActivity { animation: none; }
+        }
+        .settingsChangeNotice,
+        .catalogRefreshPrompt {
+            margin: .75em 0;
+            padding: .75em;
+            border: 1px solid #8a6800;
+            border-radius: .25em;
+            background: #fff2a8;
+            color: #332900;
+        }
+        .tuneInLockControls > .settingsChangeNotice {
+            flex: 1 1 20rem;
+            min-inline-size: 0;
+            margin: 0;
+            padding: .45em .65em;
+            font-size: .9em;
+            overflow-wrap: anywhere;
+        }
+        .tuneInCleanupWarning {
+            border: 1px solid var(--tunein-neutral-border);
+            border-radius: .35em;
+            padding: .85em 1em;
+        }
+        .tuneInRefresh > .refreshStatus {
+            margin: 0;
+            font-weight: 600;
+            overflow-wrap: anywhere;
+        }
+        .tuneInRefreshActions, .tuneInCleanupActions {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: .35em;
+        }
+        .tuneInRefreshActions {
+            justify-content: center;
+        }
+        .cleanupStationResults {
+            display: grid;
+            gap: .35em;
+            max-height: 20em;
+            overflow-y: auto;
+        }
+        .cleanupStationMatch {
+            text-align: left;
+            margin: 0;
+            width: 100%;
+            overflow-wrap: anywhere;
+        }
+        .cleanupStationMatch[aria-pressed="true"] {
+            outline: 2px solid #52b54b;
+        }
+        .cleanupStationMatchPath {
+            display: block;
+            font-size: .85em;
+            opacity: .75;
+        }
+        .tuneInCleanupBackupWarning {
+            margin-inline-start: 1.25em;
+            padding: .8em 1em;
+            border-inline-start: .25em solid #d64545;
+            border-radius: .25em;
+            background: color-mix(in srgb, #d64545 12%, transparent);
+        }
+        .tuneInDiscoveryBackupWarning {
+            border: 2px solid #d64545;
+            padding: .8em 1em;
+        }
+        .discoveryRiskDialog {
+            max-block-size: calc(100vh - 3rem);
+            overflow-y: auto;
+        }
+        .tuneInRefresh .refreshMetrics {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+            gap: .75em 1.5em;
+            margin: .75em 0;
+        }
+        .tuneInRefresh .refreshMetrics > div {
+            min-width: 0;
+        }
+        .tuneInRefresh .refreshMetrics dt {
+            font-size: .85em;
+        }
+        .tuneInRefresh .refreshMetrics dd {
+            margin: .15em 0 0;
+            font-weight: 600;
+            font-variant-numeric: tabular-nums;
+            overflow-wrap: anywhere;
+        }
+        .globalFields, .configurationFields {
+            border: 0;
+            margin: 0;
+            min-inline-size: 0;
+            padding: 0;
+        }
+        .tuneInRefresh > .tuneInSectionBox, .tuneInRefresh > .tuneInLibraryRefresh {
+            margin-block-start: 1em;
+        }
+        .tuneInRefresh .refreshFailureLog, .tuneInRefresh .refreshPendingFolderText,
+        .tuneInRefresh .diagnosticsPreview, .tuneInRefresh .diagnosticsDraftTitle, .tuneInRefresh .diagnosticsDraftBody {
+            box-sizing: border-box;
+            max-height: 20rem;
+            overflow: auto;
+            padding: .75em;
+            border: 1px solid var(--tunein-neutral-border);
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+        }
+        .tuneInRefreshCategories {
+            list-style: none;
+            margin: .75em 0;
+            padding: 0;
+        }
+        .tuneInRefreshCategories li {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: .25em 1em;
+            padding: .35em .45em;
+            border-inline-start: .25em solid transparent;
+            border-radius: .3em;
+        }
+        .tuneInRefreshCategories li[data-refreshing="true"] {
+            border-inline-start-color: #b97820;
+            background: color-mix(in srgb, #ffcb71 18%, transparent);
+        }
+        .tuneInRefreshCategoryCaption {
+            display: inline-flex;
+            align-items: center;
+            flex-wrap: wrap;
+        }
+        .tuneInRefreshCategoryActions {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: .5em;
+            margin-inline-start: auto;
+        }
+        .tuneInStationCounts {
+            display: flex;
+            flex-wrap: wrap;
+            gap: .4em 1.25em;
+            margin: .35em .5em .35em 0;
+            font-variant-numeric: tabular-nums;
+        }
+        .tuneInStationCounts dt {
+            font-size: .85em;
+        }
+        .tuneInStationCounts dd {
+            margin: .2em 0 0;
+            font-weight: 600;
+        }
+        .tuneInSelectors { container-type: inline-size; }
+        .tuneInSelectorCategory[open] {
+            border: 0;
+            padding: 0;
+        }
+        .tuneInSelectorCategory > summary {
+            overflow-wrap: anywhere;
+        }
+        .tuneInSelectorMode {
+            display: block;
+            max-inline-size: 100%;
+            margin-block: .5em;
+        }
+        .tuneInSelectorColumns {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            align-items: start;
+            gap: 1em;
+        }
+        .tuneInSelectorColumns[data-mode="all"] {
+            grid-template-columns: minmax(0, 1fr);
+        }
+        .tuneInSelectorPicker,
+        .tuneInSelectorSavedColumn {
+            min-inline-size: 0;
+        }
+        .tuneInSelectorSavedColumn h3 {
+            margin: .2em 0 .6em;
+        }
+        .tuneInSelectorSavedActions {
+            display: flex;
+            flex-wrap: wrap;
+            gap: .5em;
+            margin-block-end: .5em;
+        }
+        .tuneInSelectorSavedChoice {
+            padding-block: .25em;
+            overflow-wrap: anywhere;
+        }
+        .tuneInSelectorRemovalChoice {
+            display: flex;
+            align-items: center;
+            gap: .5em;
+        }
+        .tuneInSelectorRemovalChoice span {
+            overflow-wrap: anywhere;
+        }
+        @container (max-width: 42em) {
+            .tuneInSelectorColumns {
+                grid-template-columns: minmax(0, 1fr);
+                gap: .5em;
+            }
+        }
+        .tuneInSelectors .tuneInSelectorWindow {
+            box-sizing: border-box;
+            height: 24rem;
+            max-height: 60vh;
+            width: 100%;
+            overflow-y: auto;
+            overscroll-behavior-y: contain;
+            padding: .5em;
+            border: 1px solid var(--tunein-neutral-border);
+        }
+        .tuneInSelectors .tuneInSelectorResults {
+            list-style: none;
+            margin: 0;
+            padding: 0;
+        }
+        .tuneInSelectors .tuneInSelectorBranch {
+            padding-inline-start: 1em;
+        }
+        .tuneInSelectors .tuneInSelectorStatus {
+            margin: .5em 0;
+        }
+        .tuneInSelectors .tuneInSelectorStatus:empty {
+            display: none;
+        }
+        .tuneInSelectors .tuneInSelectorRow {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) auto;
+            align-items: start;
+            position: relative;
+            min-height: 3em;
+        }
+        .tuneInSelectors .tuneInSelectorRow > details {
+            grid-area: 1 / 1 / auto / -1;
+            min-width: 0;
+        }
+        .tuneInSelectors .tuneInSelectorRow > details > summary {
+            margin-inline-end: 5.5em;
+        }
+        .tuneInSelectors .tuneInSelectorRow > span,
+        .tuneInSelectors summary:not(.tuneInSectionLabel) {
+            padding: .75em .25em;
+            overflow-wrap: anywhere;
+        }
+        .tuneInSelectors summary {
+            cursor: pointer;
+        }
+        .tuneInSelectors .tuneInSelectorAdd {
+            grid-area: 1 / 2;
+            justify-self: end;
+            z-index: 1;
+            margin: .25em 0;
+        }
+        .tuneInPluginVersion {
+            margin: 0 0 .25em;
+            text-align: end;
+            font-size: .85em;
+            opacity: .7;
+        }
+        .tuneInArtworkPacks {
+            display: flow-root;
+            margin: 1em 0;
+            padding: .8em 1em;
+            border-inline-start: .25em solid #39b9aa;
+            border-radius: .25em;
+            font-size: .9em;
+        }
+        .tuneInArtworkPacks > summary {
+            cursor: pointer;
+            font-weight: 700;
+        }
+        .tuneInArtworkPacks[open] > summary {
+            margin-block-end: .75em;
+        }
+        .tuneInArtworkTableScroll {
+            max-inline-size: 100%;
+            overflow-x: auto;
+        }
+        .tuneInArtworkPacks table {
+            width: max-content;
+            min-width: 100%;
+            border-collapse: collapse;
+        }
+        .tuneInArtworkPacks th, .tuneInArtworkPacks td {
+            padding: .25em .5em .25em 0;
+            text-align: left;
+            vertical-align: top;
+            white-space: nowrap;
+        }
+        .tuneInArtworkTableScroll:focus-visible {
+            outline: 2px solid currentColor;
+            outline-offset: 2px;
+        }
+        .tuneInArtworkPacks details {
+            margin-top: .75em;
+        }
+        .tuneInArtworkActions {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: .5em;
+            margin: .75em 0;
+        }
+        .artworkUnscannedLabel .artworkApproveUnscanned {
+            appearance: auto;
+            position: static;
+            display: inline-block;
+            opacity: 1;
+            inline-size: 1em;
+            block-size: 1em;
+            vertical-align: middle;
+        }
+        .tuneInArtworkCheckPreference {
+            display: flex;
+            align-items: center;
+            gap: .4em;
+            margin: .5em 0;
+        }
+        .tuneInFieldHeading, .tuneInApiIntervalRow, .tuneInArtworkCheckPreference {
+            position: relative;
+        }
+        .tuneInFieldHeading {
+            display: flex;
+            align-items: center;
+            gap: .2em;
+            flex-wrap: nowrap;
+        }
+        .tuneInFieldHeading > label {
+            margin: 0;
+            min-width: 0;
+        }
+        .tuneInFieldHeading > .emby-checkbox-label {
+            flex: 0 1 auto;
+            inline-size: fit-content;
+            max-inline-size: calc(100% - 44px - .2em);
+        }
+        .tuneInFieldHeading > .tuneInHelp {
+            flex: none;
+        }
+        .tuneInObservationRow {
+            flex-wrap: wrap;
+            gap: .35em;
+        }
+        .tuneInObservationRow > .emby-checkbox-label {
+            max-inline-size: 100%;
+        }
+        .tuneInAdvancedSettings .inputContainer {
+            display: flex;
+            align-items: center;
+            flex-wrap: nowrap;
+            gap: .35em;
+        }
+        .tuneInAdvancedSettings .inputContainer > label {
+            min-width: 0;
+        }
+        .tuneInAdvancedSettings input[type="number"] {
+            inline-size: 9ch;
+            flex: none;
+        }
+        .tuneInAdvancedSettings input.maxStationCount {
+            inline-size: 12ch;
+        }
+        .libraryRefreshTitle {
+            font-size: 1.15em;
+            font-weight: 600;
+            padding-block: .6em;
+        }
+        .diagnosticsHeading { display: flex; align-items: center; gap: .4em; }
+        .tuneInHelp, .tuneInArtworkHelp {
+            position: relative;
+            display: inline-flex;
+            margin: 0;
+            max-width: 100%;
+            vertical-align: middle;
+        }
+        .tuneInHelp > summary, .tuneInArtworkHelp > summary {
+            display: inline-flex;
+            min-width: 44px;
+            min-height: 44px;
+            flex: none;
+            align-items: center;
+            justify-content: center;
+            cursor: help;
+            list-style: none;
+            font-size: 0;
+        }
+        .tuneInHelp > summary::before, .tuneInArtworkHelp > summary::before {
+            content: 'i';
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            box-sizing: border-box;
+            width: 1.35rem;
+            height: 1.35rem;
+            border: 1.5px solid currentColor;
+            border-radius: 50%;
+            font: 600 .85rem/1 system-ui, sans-serif;
+        }
+        .tuneInHelp > summary::-webkit-details-marker, .tuneInArtworkHelp > summary::-webkit-details-marker {
+            display: none;
+        }
+        .tuneInHelp > summary:focus-visible, .tuneInArtworkHelp > summary:focus-visible {
+            outline: 2px solid currentColor;
+            outline-offset: 2px;
+        }
+        .tuneInHelp > :not(summary), .tuneInArtworkHelp > :not(summary) {
+            position: absolute;
+            z-index: 10;
+            left: var(--tunein-help-left, 100%);
+            top: var(--tunein-help-top, 0);
+            box-sizing: border-box;
+            width: min(20rem, calc(100vw - 1rem));
+            max-height: calc(100vh - 1rem);
+            overflow-y: auto;
+            margin: 0;
+            padding: .65em .8em;
+            border: 1px solid currentColor;
+            border-radius: .35em;
+            background: hsl(var(--background-hue, 0), var(--background-saturation, 0%), var(--background-lightness, 100%));
+            color: hsl(var(--theme-text-color-hue, 0), var(--theme-text-color-saturation, 0%), var(--theme-text-color-lightness, 0%));
+            box-shadow: 0 .25em .8em rgb(0 0 0 / .25);
+            overflow-wrap: anywhere;
+        }
+        .tuneInArtworkTooltip {
+            font-size: .95em;
+            font-weight: 400;
+            line-height: 1.4;
+            visibility: hidden;
+            opacity: 0;
+            pointer-events: none;
+        }
+        .tuneInArtworkHelp[open] .tuneInArtworkTooltip {
+            visibility: visible;
+            opacity: 1;
+            pointer-events: auto;
+        }
+        .tuneInArtworkSample {
+            float: right;
+            width: min(200px, 40%);
+            margin: 0 0 .75em .75em;
+            font-size: .85em;
+        }
+        .tuneInArtworkSample img {
+            display: block;
+            width: 100%;
+            height: auto;
+        }
+        .tuneInHero {
+            position: relative;
+            max-width: 40rem;
+            aspect-ratio: 32 / 9;
+            margin: 0 auto .5em;
+            border-radius: .75em;
+            overflow: hidden;
+            background: transparent;
+        }
+        .tuneInHero[hidden] {
+            display: none;
+        }
+        .tuneInHeroArt {
+            display: block;
+            width: 100%;
+            height: 100%;
+            transition: transform .6s ease, filter .6s ease;
+        }
+        .tuneInHeroWave {
+            position: absolute;
+            left: 37.2%;
+            top: 41.7%;
+            width: 12%;
+            aspect-ratio: 1;
+            border: 2px solid #18d6cc;
+            border-radius: 50%;
+            opacity: 0;
+            transform: translate(-50%, -50%) scale(.3);
+            pointer-events: none;
+        }
+        .tuneInHeroWave + .tuneInHeroWave {
+            border-color: #ff3fc8;
+        }
+        .tuneInHeroPanel {
+            position: absolute;
+            left: 56%;
+            top: 21.5%;
+            width: 23.3%;
+            height: 45%;
+            border-radius: 5.5% / 8.7%;
+            overflow: hidden;
+            pointer-events: none;
+        }
+        .tuneInHeroPanel::before {
+            content: "";
+            position: absolute;
+            inset: -20% auto -20% 0;
+            width: 35%;
+            background: linear-gradient(100deg, transparent, rgba(255, 255, 255, .35), transparent);
+            transform: translateX(-150%) skewX(-15deg);
+        }
+        .tuneInHero:hover .tuneInHeroArt {
+            transform: scale(1.03);
+            filter: brightness(1.12) saturate(1.15);
+        }
+        .tuneInHeroWave {
+            animation: tuneInHeroWave 8s ease-out infinite;
+        }
+        .tuneInHeroWave + .tuneInHeroWave {
+            animation-delay: .6s;
+        }
+        .tuneInHeroPanel {
+            animation: tuneInHeroGlow 8s ease-in-out infinite;
+        }
+        .tuneInHeroPanel::before {
+            animation: tuneInHeroShine 8s ease-in-out infinite;
+        }
+        @keyframes tuneInHeroWave {
+            0% { opacity: .9; transform: translate(-50%, -50%) scale(.3); }
+            22%, 100% { opacity: 0; transform: translate(-50%, -50%) scale(5); }
+        }
+        @keyframes tuneInHeroGlow {
+            0%, 30%, 100% { box-shadow: 0 0 0 rgba(24, 214, 204, 0); }
+            15% { box-shadow: 0 0 1.5em rgba(24, 214, 204, .75), inset 0 0 1em rgba(24, 214, 204, .25); }
+        }
+        @keyframes tuneInHeroShine {
+            0% { transform: translateX(-150%) skewX(-15deg); }
+            20%, 100% { transform: translateX(400%) skewX(-15deg); }
+        }
+        @media (prefers-reduced-motion: reduce) {
+            .tuneInHeroArt { transition: none; }
+            .tuneInHero:hover .tuneInHeroArt { transform: none; }
+            .tuneInHeroWave,
+            .tuneInHeroPanel,
+            .tuneInHeroPanel::before { animation: none; }
+        }
+    </style>    <div class="scrollSlider flex-grow flex-direction-column padded-left padded-left-page padded-right padded-top-page padded-bottom-page settingsContainer">
 
-        <form class="auto-center fieldsets">
-            <p class="status" role="status" aria-live="polite"></p>
-            <fieldset class="configurationFields" disabled>
-            <legend>Configured browsing</legend>
-            <p>Enable browsing and choose categories before opening TuneIn. Existing username and coordinates are retained, but do not enable browsing automatically.</p>
-            <label class="emby-checkbox-label">
-                <input type="checkbox" is="emby-checkbox" class="configurationCompleted" />
-                <span>Enable configured browsing after saving</span>
-            </label>
-            <h2>Categories</h2>
-            <div class="categories"></div>
-            <h2>Favorites and Local Radio</h2>
-            <div class="fieldset-fields">
-                <div class="inputContainer fieldset-field">
-                    <input type="text" is="emby-input" class="txtUsername" label="Your Tune In username:" maxlength="128" />
-                </div>
-                <div class="selectContainer fieldset-field">
-                    <select is="emby-select" class="localSource" label="Local Radio source:">
-                        <option value="">Choose a source</option>
-                        <option value="regions">Saved cities and regions</option>
-                        <option value="coordinates">Coordinates</option>
-                    </select>
-                    <div class="fieldDescription">When Local Radio is enabled, choose one source. Switching sources keeps your saved regions and coordinate text.</div>
-                </div>
-                <div class="inputContainer fieldset-field">
-                    <input type="text" is="emby-input" class="txtLatLon" label="Your LatLon:" />
-                    <div class="fieldDescription">
-                        Your LatLon can be found at <a is="emby-linkbutton" class="button-link" target="_blank" href="https://www.latlong.net">https://www.latlong.net</a>.
-                    </div>
+        <div class="tuneInWorkspace">
+        <section class="tuneInReadiness" aria-label="Catalog setup checklist" tabindex="0" hidden>
+            <strong>Catalog setup checklist</strong>
+            <ul>
+                <li><label><input class="readinessFilteringCheck" type="checkbox" disabled><span class="readinessFiltering"></span></label></li>
+                <li><label><input class="readinessCategoryCheck" type="checkbox" disabled><span class="readinessCategory"></span></label></li>
+                <li><label><input class="readinessRequirementsCheck" type="checkbox" disabled><span class="readinessRequirements"></span></label></li>
+                <li><label><input class="readinessSavedCheck" type="checkbox" disabled><span class="readinessSaved"></span></label></li>
+                <li><label><input class="readinessChannelCheck" type="checkbox" disabled><span class="readinessChannel"></span></label></li>
+                <li><label><input class="readinessBaselineCheck" type="checkbox" disabled><span class="readinessBaseline"></span></label></li>
+                <li><span class="readinessArtwork">Advisory: Artwork storage has not been checked.</span></li>
+            </ul>
+            <p class="fieldDescription">These boxes reflect status automatically. Saving locks settings but does not start a refresh. Start the first refresh manually. Emby's Refresh Internet Channels task does not need to run first.</p>
+        </section>
+        <div class="auto-center tuneInPanelLayout">
+        <div class="tuneInPinned" tabindex="0" role="region" aria-label="TuneIn header and notices">
+        <div class="tuneInHero" hidden>
+            <img class="tuneInHeroArt" alt="TuneIn Control Panel artwork, Powered by TuneIn" width="1280" height="360" decoding="async">
+            <span class="tuneInHeroWave" aria-hidden="true"></span>
+            <span class="tuneInHeroWave" aria-hidden="true"></span>
+            <span class="tuneInHeroPanel" aria-hidden="true"></span>
+        </div>
+            <div class="tuneInLockControls">
+                <p class="status settingsChangeNotice" role="status" aria-live="polite" hidden>Unsaved settings changes. Save to apply them. Changes to the catalog require a Catalog Refresh after saving; saving does not start a refresh.</p>
+                <div class="tuneInLockActions">
+                <label class="tuneInLockToggle">
+                    <span class="settingsLockCaption" id="tuneInLockCaption">Settings</span>
+                    <input type="checkbox" role="switch" class="settingsLocked" aria-labelledby="tuneInLockCaption" aria-describedby="tuneInLockStatus" disabled />
+                    <span class="tuneInLockTrack" aria-hidden="true"></span>
+                    <span class="settingsLockState" aria-hidden="true">Checking</span>
+                </label>
+                <details class="tuneInArtworkHelp">
+                    <summary aria-label="About the settings lock">?</summary>
+                    <div class="tuneInArtworkTooltip">Manually unlock to edit saved settings, including optional checks. Saving, catalog refreshes, cleanup, Backup Emby and artwork installation lock settings on the server. Settings stay locked afterward; unlocking and edits are blocked while work is active.</div>
+                </details>
                 </div>
             </div>
-            <h2>Saved selections</h2>
-            <p>Choose All or Selected for Music, By Language, and By Location. Selected requires an enabled saved choice. Local Radio uses its chosen source.</p>
-            <div class="selectors"></div>
-            <h2>Playback</h2>
-            <label class="emby-checkbox-label">
-                <input type="checkbox" is="emby-checkbox" class="allowDirectHlsPlayback" />
-                <span>Allow direct HLS playback</span>
-            </label>
-            <p>HLS-only stations require this option. Direct HLS lets Emby fetch streams without the relay's address and redirect checks; enable it only for trusted networks.</p>
-            <p>After saving, run Emby's Refresh Internet Channels task to replace stale TuneIn items. Saved TuneIn settings do not start a refresh.</p>
+            <p id="tuneInLockStatus" class="settingsLockStatus" role="status">Reading settings lock...</p>
+            <p class="status playbackSecurityWarning" role="alert" hidden></p>
+            <p id="tuneInSettingsMessage" class="status settingsMessage" role="status" aria-live="polite"></p>
+            <span id="tuneInSettingFieldError" class="tuneInScreenReaderOnly"></span>
+            <p class="status stationDeletionNotice" role="status" aria-live="polite" hidden></p>
+            <p class="status catalogRefreshPrompt" role="status" hidden></p>
+        </div>
+        <form class="auto-center fieldsets">
+            <div class="tuneInSection tuneInSectionBox tuneInGlobalPanel">
+            <details class="tuneInSection tuneInGlobal" open>
+                <summary class="globalSummary">Settings</summary>
+                <fieldset class="globalFields" disabled aria-label="Settings">
+                    <fieldset class="loginFields" disabled>
+                        <legend>TuneIn Favorites and Location</legend>
+                        <div class="tuneInLoginRow">
+                            <div class="inputContainer">
+                                <div class="tuneInFieldHeading">
+                                <label for="tuneInUsername">TuneIn User:</label>
+                                <details class="tuneInHelp"><summary aria-label="Help: TuneIn user">?</summary>
+                                    <div class="fieldDescription" id="tuneInUsernameHint">Your TuneIn username is only used for My Favorites.</div>
+                                </details>
+                                </div>
+                                <input id="tuneInUsername" type="text" class="txtUsername" maxlength="128" aria-describedby="tuneInUsernameHint" />
+                                <p id="tuneInFavoritesValidation" class="favoritesValidation fieldDescription tuneInValidationError" role="status" hidden></p>
+                            </div>
+                            <div class="selectContainer">
+                                <div class="tuneInFieldHeading">
+                                <label for="tuneInLocalSource">Local Radio source:</label>
+                                <details class="tuneInHelp"><summary aria-label="Help: Local Radio source">?</summary>
+                                    <div class="fieldDescription" id="tuneInLocalSourceHint">When Local Radio is enabled, choose one source. Switching sources keeps your saved regions and coordinate text.</div>
+                                </details>
+                                </div>
+                                <select is="emby-select" id="tuneInLocalSource" class="localSource" aria-describedby="tuneInLocalSourceHint">
+                                    <option value="">Choose a source</option>
+                                    <option value="regions">Saved cities and regions</option>
+                                    <option value="coordinates">Coordinates</option>
+                                </select>
+                                <p id="tuneInLocalValidation" class="localValidation fieldDescription tuneInValidationError" role="status" hidden></p>
+                            </div>
+                            <div class="inputContainer">
+                                <div class="tuneInFieldHeading">
+                                <label for="tuneInLatLon">Your LatLon:</label>
+                                <details class="tuneInHelp"><summary aria-label="Help: coordinates">?</summary>
+                                <div class="fieldDescription" id="tuneInCoordinatesHint">
+                                    Your LatLon can be found at <a is="emby-linkbutton" class="button-link" target="_blank" href="https://www.latlong.net">https://www.latlong.net</a>.
+                                </div>
+                                </details>
+                                </div>
+                                <input id="tuneInLatLon" type="text" class="txtLatLon" aria-describedby="tuneInCoordinatesHint" />
+                            </div>
+                        </div>
+                    </fieldset>
+                    <div class="tuneInFieldHeading"><label class="emby-checkbox-label">
+                        <input type="checkbox" is="emby-checkbox" class="configurationCompleted" aria-describedby="tuneInFilteringHint" checked />
+                        <span>Enable TuneIn Station Filtering</span>
+                    </label>
+                    <details class="tuneInHelp"><summary aria-label="Help: station filtering">?</summary>
+                        <p class="fieldDescription" id="tuneInFilteringHint">Save Settings to enable station filtering and catalog refreshes.</p>
+                    </details>
+                    </div>
+                    <div class="tuneInFieldHeading"><label class="emby-checkbox-label">
+                        <input type="checkbox" is="emby-checkbox" class="hideRegionalGenres" aria-describedby="tuneInRegionalGenresHint" />
+                        <span>Hide the Individual Genre Folders</span>
+                    </label>
+                    <details class="tuneInHelp"><summary aria-label="Help: genre folders">?</summary>
+                        <p class="fieldDescription" id="tuneInRegionalGenresHint">Hides genre shortcuts in Local Radio, By Location, Talk, Sports and Podcasts. The By Genre folder stays available where TuneIn provides it.</p>
+                    </details>
+                    </div>
+                    <div class="inputContainer">
+                        <label for="tuneInMaxStationCount">Max Station Count:</label>
+                        <input id="tuneInMaxStationCount" type="number" class="maxStationCount" min="5" max="10000" step="1" placeholder="Unlimited" aria-describedby="tuneInMaxStationCountHint" disabled />
+                        <details class="tuneInHelp"><summary aria-label="Help: Max Station Count">?</summary>
+                            <div class="fieldDescription" id="tuneInMaxStationCountHint">Per top-level category: 5 to 10000 unique TuneIn stations (default: 500). All Music genres share one counter; repeated placements count once. Leave blank for unlimited. This limits new discovery, not retained station totals.</div>
+                        </details>
+                    </div>
+                    <div class="inputContainer">
+                        <label for="tuneInTraversalDepthLimit">Traversal depth limit:</label>
+                        <input id="tuneInTraversalDepthLimit" type="number" class="traversalDepthLimit" min="3" max="50" step="1" required aria-describedby="tuneInTraversalDepthLimitHint" disabled />
+                        <details class="tuneInHelp"><summary aria-label="Help: traversal depth">?</summary>
+                            <div class="fieldDescription" id="tuneInTraversalDepthLimitHint">TuneIn levels: 3 to 50 (default: 10). The top-level category is level 0; every folder transition, including More Stations, adds one level. Additional depths allow traversing more stations, subject to Max Station Count. Reaching either limit still imports the limited discovery and retains existing entries allowed by saved filters. Retained deeper folders remain available; Emby import depth is not capped.</div>
+                        </details>
+                    </div>
+                    <div class="selectContainer">
+                        <label for="tuneInPodcastEpisodeOrder">Podcast episode order:</label>
+                        <div class="tuneInPodcastOrderRow">
+                        <div class="tuneInPodcastSelect">
+                        <select is="emby-select" id="tuneInPodcastEpisodeOrder" class="podcastEpisodeOrder" aria-describedby="tuneInPodcastEpisodeOrderHint" disabled>
+                            <option value="Latest">Latest</option>
+                            <option value="Oldest">Oldest</option>
+                            <option value="Provider">Provider's ordering</option>
+                        </select>
+                        </div>
+                        <details class="tuneInHelp"><summary aria-label="Help: podcast episode order">?</summary>
+                            <p class="fieldDescription" id="tuneInPodcastEpisodeOrderHint">Select an episode from the show's available recent episodes. Latest is the default. Provider's ordering falls back to Latest when no order is supplied. When dates are incomplete, Latest uses the first and Oldest the last episode in TuneIn's observed listing order; their chronology cannot be guaranteed.</p>
+                        </details>
+                        </div>
+                    </div>
+                    <div class="tuneInPartialImport">
+                        <div class="tuneInFieldHeading"><label class="emby-checkbox-label">
+                            <input type="checkbox" is="emby-checkbox" class="allowPartialCatalogImport" aria-describedby="tuneInPartialImportHint" />
+                            <span>Import Valid Results when catalog entries are skipped</span>
+                        </label>
+                        <details class="tuneInHelp"><summary aria-label="Help: partial imports">?</summary>
+                            <div class="fieldDescription" id="tuneInPartialImportHint">
+                                <p>On by default. Retains saved entries where possible; otherwise excludes rejected entries.</p>
+                                <p class="tuneInPartialImportWarning">Warning: Skipped entries can represent whole branches. Results remain Partial. Unsafe destinations, request failures, cancellation and limits are not bypassed.</p>
+                            </div>
+                        </details>
+                        </div>
+                    </div>
+                </fieldset>
+                    <details class="tuneInArtworkPacks">
+                        <summary class="tuneInGuideSummary"><span>Custom Artwork Packs</span> <span class="artworkStorageHeader" role="status" aria-live="polite"></span><a href="#tuneInArtworkGuide" class="tuneInGuideLink tuneInArtworkGuideLink" aria-label="Artwork guidance">Guidance</a></summary>
+                        <p class="artworkStorageMessage" role="status" aria-live="polite"></p>
+                        <div class="tuneInArtworkTableScroll" role="region" aria-label="Custom artwork packs table, scroll horizontally for server folders" tabindex="0">
+                        <table aria-label="Custom artwork packs">
+                            <thead><tr><th scope="col">Artwork</th><th scope="col">Installed pack</th><th scope="col">Images</th><th scope="col">Server folder</th></tr></thead>
+                            <tbody>
+                               <tr><th scope="row">Music genres</th><td><strong class="artworkGenresName">Loading...</strong></td><td class="artworkGenresImages">Loading...</td><td><code class="artworkGenresPath">Loading...</code> <span class="artworkGenresChanges"></span></td></tr>
+                               <tr><th scope="row">Languages</th><td><strong class="artworkLanguagesName">Loading...</strong></td><td class="artworkLanguagesImages">Loading...</td><td><code class="artworkLanguagesPath">Loading...</code> <span class="artworkLanguagesChanges"></span></td></tr>
+                               <tr><th scope="row">Locations</th><td><strong class="artworkLocationsName">Loading...</strong></td><td class="artworkLocationsImages">Loading...</td><td><code class="artworkLocationsPath">Loading...</code> <span class="artworkLocationsChanges"></span></td></tr>
+                               <tr><th scope="row">Categories</th><td><strong class="artworkCategoriesName">Loading...</strong></td><td class="artworkCategoriesImages">Loading...</td><td><code class="artworkCategoriesPath">Loading...</code> <span class="artworkCategoriesChanges"></span></td></tr>
+                            </tbody>
+                        </table>
+                        </div>
+                        <input type="file" class="artworkFile" accept=".zip,application/zip" hidden />
+                        <div class="tuneInArtworkActions">
+                            <button is="emby-button" type="button" class="raised button-submit emby-button artworkUpload">Upload Artwork Pack</button>
+                            <button is="emby-button" type="button" class="raised button-submit optionalChecksRun">Run Checks Now</button>
+                        </div>
+                        <div class="tuneInArtworkCheckPreference">
+                            <label class="emby-checkbox-label">
+                                <input type="checkbox" is="emby-checkbox" class="skipOptionalChecks" aria-describedby="tuneInOptionalChecksHint" />
+                                <span>Skip automatic artwork pack status checks</span>
+                            </label>
+                            <details class="tuneInArtworkHelp">
+                                <summary aria-label="Artwork status check information" aria-describedby="tuneInOptionalChecksHint">?</summary>
+                                <span class="tuneInArtworkTooltip" id="tuneInOptionalChecksHint" role="tooltip">Skips only automatic artwork manifest/image-hash scans. Available after settings are saved and a new category refresh succeeds (existing installations need one; partial or limited results do not qualify). Results can be stale; automatic scans cache up to five minutes. Run Checks Now scans on demand. Other readiness, lock, registration, and installation-safety checks remain live.</span>
+                            </details>
+                        </div>
+                        <p class="optionalChecksUnlockHint tuneInDynamicNotice" role="status" hidden>Unlock Settings to change this option. Changes are unavailable while refresh or maintenance work is active.</p>
+                        <p class="optionalChecksMessage" role="status" aria-live="polite"></p>
+                        <p class="optionalChecksStatus" role="status" aria-live="polite">Artwork checks have not run yet.</p>
+                        <p class="artworkUploadMessage" role="status" aria-live="polite"></p>
+                    </details>
+                        <dialog id="tuneInArtworkGuide" class="tuneInRecoveryDialog tuneInGuideDialog" aria-labelledby="tuneInArtworkGuideTitle">
+                            <h2 id="tuneInArtworkGuideTitle">Artwork Guidance</h2>
+                            <p>Obtain or create a compatible scope ZIP. The separate <a is="emby-linkbutton" class="button-link" href="https://github.com/oconnoradv/EmbyTuneInArt" target="_blank" rel="noopener noreferrer">EmbyTuneInArt</a> project is GPL-3.0 licensed; review its terms and the rights for any artwork separately.</p>
+                            <p>Unlock settings, choose <strong>Upload Artwork Pack</strong> and select a compatible ZIP. The server validates and, when available, scans it. Review the result before confirming: installation replaces the entire artwork scope. If no scanner is available, explicit approval is required; scanner errors or threats block installation. Validation and scanning cannot guarantee malware-free images.</p>
+                            <p>After installation, choose Refresh now or Later. Genre artwork affects Music and Language; other packs affect their corresponding enabled categories. Refreshes may be blocked by active work or readiness.</p>
+                            <p>For manual installation, compatibility requirements and troubleshooting, see the plugin's artwork documentation.</p>
+                            <button is="emby-button" type="button" class="raised button-submit tuneInArtworkGuideClose">Close guide</button>
+                        </dialog>
+                <fieldset class="globalFields advancedFields" disabled aria-label="Advanced TuneIn Settings">
+                    <details class="tuneInAdvancedSettings">
+                        <summary><span>Advanced Settings</span> <a href="#tuneInAdvancedGuide" class="tuneInAdvancedGuideLink" aria-label="Advanced settings guidance">Guidance</a></summary>
+                        <p class="fieldDescription">Advanced options affect discovery, imports, playback and diagnostics. Change them only when needed.</p>
+                        <details>
+                            <summary>Discovery limits</summary>
+                        <div class="inputContainer">
+                            <label for="tuneInDiscoveryDeadline">Discovery deadline (hours):</label>
+                            <input id="tuneInDiscoveryDeadline" type="number" class="discoveryDeadlineHours" min="2" max="48" step="1" aria-describedby="tuneInDiscoveryDeadlineHint" required disabled />
+                            <details class="tuneInHelp"><summary aria-label="Help: discovery deadline">?</summary>
+                                <div class="fieldDescription" id="tuneInDiscoveryDeadlineHint">Time allowed for catalog discovery: 2 to 48 hours (default: 12), excluding import time. On timeout, active work drains and the refresh stops without an automatic retry. Saved discovery pages can be reused by a manual refresh.</div>
+                            </details>
+                        </div>
+                        </details>
+                        <details>
+                            <summary>Request pacing &amp; retry</summary>
+                        <div class="inputContainer">
+                            <div class="tuneInApiIntervalRow">
+                                <label for="tuneInApiInterval">API request interval (seconds):</label>
+                                <input id="tuneInApiInterval" type="number" class="apiRequestIntervalSeconds" min="1" max="30" step="1" aria-describedby="tuneInApiIntervalHint" required disabled />
+                            <details class="tuneInHelp"><summary aria-label="Help: API request interval">?</summary>
+                                <div class="fieldDescription" id="tuneInApiIntervalHint">Minimum delay between TuneIn API request starts: 1 to 30 seconds (default: 3). TuneIn retry delays are always honored.</div>
+                            </details>
+                            </div>
+                        </div>
+                        <div class="inputContainer">
+                            <label for="tuneInMaximumRateLimitWait">Maximum rate-limit wait per refresh (minutes):</label>
+                            <input id="tuneInMaximumRateLimitWait" type="number" class="maximumRateLimitWaitMinutes" min="5" max="60" step="1" required aria-describedby="tuneInMaximumRateLimitWaitHint" disabled />
+                            <details class="tuneInHelp"><summary aria-label="Help: rate-limit wait">?</summary>
+                                <div class="fieldDescription" id="tuneInMaximumRateLimitWaitHint">Total time this refresh may spend waiting after TuneIn rate limits, including Retry-After delays. 5 to 60 minutes (default: 15).</div>
+                            </details>
+                        </div>
+                        <div class="inputContainer">
+                            <label for="tuneInRateLimitRetries">Consecutive HTTP 429 retries:</label>
+                            <input id="tuneInRateLimitRetries" type="number" class="maximumConsecutiveRateLimitRetries" min="0" max="10" step="1" required aria-describedby="tuneInRateLimitRetriesHint" disabled />
+                            <details class="tuneInHelp"><summary aria-label="Help: HTTP 429 retries">?</summary>
+                                <div class="fieldDescription" id="tuneInRateLimitRetriesHint">0 to 10 retries (default: 6). The separate rate-limit wait budget and retry delays still apply.</div>
+                            </details>
+                        </div>
+                        </details>
+                        <details>
+                            <summary>Import behavior</summary>
+                        <div class="inputContainer">
+                            <label for="tuneInImportDeadline">Import deadline (hours):</label>
+                            <input id="tuneInImportDeadline" type="number" class="importDeadlineHours" min="1" max="100" step="1" aria-describedby="tuneInImportDeadlineHint" required disabled />
+                            <details class="tuneInHelp"><summary aria-label="Help: import deadline">?</summary>
+                                <div class="fieldDescription" id="tuneInImportDeadlineHint">Time allowed per import: 1 to 100 hours (default: 24), including preparation and verification. Does not change discovery limits. On timeout, active work drains and the refresh stops without an automatic retry. A manual refresh replays the complete traversal, not the last served folder.</div>
+                            </details>
+                        </div>
+                        <div class="tuneInFieldHeading"><label class="emby-checkbox-label">
+                            <input type="checkbox" is="emby-checkbox" class="enableDiscoveryProgressiveImport" aria-describedby="tuneInDiscoveryImportWarning tuneInDiscoveryImportHint" disabled />
+                            <span>Import during category discovery</span>
+                        </label>
+                        <details class="tuneInHelp"><summary aria-label="Help: discovery imports">?</summary>
+                            <p id="tuneInDiscoveryImportHint" class="fieldDescription">Off by default. Requires Import Valid Results when catalog entries are skipped. A traversal guard declines out-of-order staged reads and keeps them on the normal browsing path; unrelated parent-first reads can still be counted, and legitimate out-of-order reads may fail verification.</p>
+                        </details>
+                        </div>
+                        <p id="tuneInDiscoveryImportWarning" class="fieldDescription">Experimental: enabling this option also enables a changed-token bridge. The traversal guard reduces false completion but does not establish request identity or guarantee server compatibility.</p>
+                        <p class="discoveryRiskUpgradeNotice fieldDescription tuneInDynamicNotice" role="status" hidden>The experimental import safeguards and risk notice have changed. The bridge remains off until you accept the current notice. Accept it to keep discovery imports enabled; saving unchecked turns them off.</p>
+                        <div class="progressivePacing" hidden>
+                            <div class="tuneInFieldHeading"><span>Discovery import pacing</span>
+                            <details class="tuneInHelp"><summary aria-label="Help: discovery import pacing">?</summary>
+                                <p id="tuneInProgressivePacingHint" class="fieldDescription">After the first pass, both the greater of the new-entry count or percentage growth and the elapsed time are required. The maximum applies per category. Defaults are 50 entries, 500 new entries, 25% growth, 45 seconds and 100 passes, respectively.</p>
+                            </details>
+                            </div>
+                            <div class="inputContainer">
+                                <label for="tuneInProgressiveFirstEntries">First pass after entries:</label>
+                                <input id="tuneInProgressiveFirstEntries" class="progressiveFirstEntries" type="number" min="1" max="10000" step="1" aria-describedby="tuneInProgressivePacingHint" required disabled />
+                            </div>
+                            <div class="inputContainer">
+                                <label for="tuneInProgressiveMinimumNewEntries">Minimum new entries between passes:</label>
+                                <input id="tuneInProgressiveMinimumNewEntries" class="progressiveMinimumNewEntries" type="number" min="1" max="10000" step="1" aria-describedby="tuneInProgressivePacingHint" required disabled />
+                            </div>
+                            <div class="inputContainer">
+                                <label for="tuneInProgressiveMinimumGrowthPercent">Minimum growth between passes (%):</label>
+                                <input id="tuneInProgressiveMinimumGrowthPercent" class="progressiveMinimumGrowthPercent" type="number" min="1" max="100" step="1" aria-describedby="tuneInProgressivePacingHint" required disabled />
+                            </div>
+                            <div class="inputContainer">
+                                <label for="tuneInProgressiveMinimumIntervalSeconds">Minimum time between passes (seconds):</label>
+                                <input id="tuneInProgressiveMinimumIntervalSeconds" class="progressiveMinimumIntervalSeconds" type="number" min="1" max="3600" step="1" aria-describedby="tuneInProgressivePacingHint" required disabled />
+                            </div>
+                            <div class="inputContainer">
+                                <label for="tuneInProgressiveMaximumPasses">Maximum discovery-time passes per category:</label>
+                                <input id="tuneInProgressiveMaximumPasses" class="progressiveMaximumPasses" type="number" min="1" max="100" step="1" aria-describedby="tuneInProgressivePacingHint" required disabled />
+                            </div>
+                        </div>
+                        </details>
+                        <details>
+                            <summary>Playback &amp; diagnostics</summary>
+                        <div class="tuneInFieldHeading tuneInObservationRow"><label class="emby-checkbox-label">
+                            <input type="checkbox" is="emby-checkbox" class="verifyStoredLibraryAfterImport" aria-describedby="tuneInStoredLibraryVerificationHint" disabled />
+                            <span>Observe stored library after import</span>
+                        </label>
+                        <label for="tuneInStoredLibraryObservationSeconds">Wait (seconds)</label>
+                        <input id="tuneInStoredLibraryObservationSeconds" class="storedLibraryObservationSeconds" type="number" min="5" max="600" step="1" aria-describedby="tuneInStoredLibraryVerificationHint" required disabled />
+                        <details class="tuneInHelp"><summary aria-label="Help: stored library observation">?</summary>
+                            <p class="fieldDescription" id="tuneInStoredLibraryVerificationHint">Off by default. After a verified import, check stored folder membership for the configured wait (5–600 seconds, default 90); Emby must honor cancellation for this limit. Missing or ambiguous results remain unconfirmed because Emby may update its library later. This does not repair or change the library.</p>
+                        </details>
+                        </div>
+                        <div class="tuneInFieldHeading"><label class="emby-checkbox-label">
+                            <input type="checkbox" is="emby-checkbox" class="enableCatalogIdentityDiagnostics" aria-describedby="tuneInIdentityDiagnosticsHint" disabled />
+                            <span>Enable catalog identity diagnostics</span>
+                        </label>
+                        <details class="tuneInHelp"><summary aria-label="Help: catalog identity diagnostics">?</summary>
+                            <p class="fieldDescription" id="tuneInIdentityDiagnosticsHint">Off by default. Enable temporarily when refreshes unexpectedly delete/recreate stations or are unusually slow. Logs aggregate saved/fresh catalog comparisons and enables unserved folder names, paths and content counts in the dashboard, stall warnings and stopped-import reports. Folder details are limited to 50 per snapshot; URLs and signed IDs are omitted. Adds processing and memory overhead; disable after troubleshooting. Does not change imports or normal error logging.</p>
+                        </details>
+                        </div>
+                        <p class="fieldDescription">Privacy warning: Diagnostic folder labels may be private; review reports before sharing.</p>
+                        <div class="tuneInFieldHeading"><label class="emby-checkbox-label">
+                            <input type="checkbox" is="emby-checkbox" class="allowDirectHlsPlayback" aria-describedby="tuneInDirectHlsHint" disabled />
+                            <span>Allow direct HLS playback</span>
+                        </label>
+                        <details class="tuneInHelp"><summary aria-label="Help: direct HLS playback">?</summary>
+                            <p class="fieldDescription" id="tuneInDirectHlsHint">Off by default. Stations are played through the plugin's relay, which only connects to public internet addresses. A few stations offer only HLS (.m3u8) streams, which the relay cannot carry.</p>
+                        </details>
+                        </div>
+                        <p class="fieldDescription">Warning: Emby fetches direct HLS streams without the plugin relay's address checks. Enable only if needed and you trust your network.</p>
+                        </details>
+                    </details>
+                </fieldset>
+            </details>
+                <dialog class="tuneInRecoveryDialog discoveryRiskDialog" aria-labelledby="discoveryRiskTitle" aria-describedby="discoveryRiskDescription">
+                    <h3 id="discoveryRiskTitle">Experimental discovery imports</h3>
+                    <p id="discoveryRiskDescription">Discovery-time imports may make stations available sooner. A traversal guard declines staged reads that do not follow the discovered parent-first path, reducing the chance that an unrelated read makes an incomplete import appear complete. It does not establish request identity: unrelated work that follows the same path can still be counted.</p>
+                    <p id="discoveryRiskPartialRequirement" class="discoveryRiskPartialRequirement" hidden>Early imports also require “Import Valid Results when catalog entries are skipped,” which is currently off. Accepting will enable both settings. This also allows ordinary refreshes to import valid results when entries are skipped; skipped entries can include whole branches and results remain Partial.</p>
+                    <ul>
+                        <li>Out-of-order staged reads use the normal browsing path and do not count toward import verification. A legitimate out-of-order Emby read can therefore make the import fail verification; unrelated parent-first reads can still be counted. Failed imports may require recovery.</li>
+                        <li>Playlists, favorites, listening history or other references may be affected and may not be restored by rebuilding the TuneIn library.</li>
+                        <li>Emby writes library changes to its database. No database corruption has been demonstrated, but server compatibility is unverified. Extra imports may slow other activity.</li>
+                        <li>The bridge may still fail when Emby does not carry its async context. Disabling this option restores exact-token routing for later imports.</li>
+                    </ul>
+                    <p class="tuneInDiscoveryBackupWarning"><strong>Back up Emby, including library metadata and TuneIn configuration, before testing.</strong></p>
+                    <p>Changes take effect only after you save settings. The plugin records and logs successful acceptance.</p>
+                    <label class="emby-checkbox-label"><input type="checkbox" is="emby-checkbox" class="discoveryRiskAccepted" /><span>I understand these risks and want to enable experimental discovery-time imports.</span></label>
+                    <div class="tuneInRecoveryActions">
+                        <button is="emby-button" type="button" class="raised button-submit discoveryRiskCancel" autofocus>Cancel</button>
+                        <button is="emby-button" type="button" class="raised button-submit discoveryRiskConfirm" disabled>Accept and continue</button>
+                    </div>
+                </dialog>
+                <dialog id="tuneInAdvancedGuide" class="tuneInRecoveryDialog tuneInAdvancedGuide" aria-labelledby="tuneInAdvancedGuideTitle">
+                    <article>
+                        <h2 id="tuneInAdvancedGuideTitle">Advanced settings guide</h2>
+                        <p>These settings control how TuneIn finds stations, adds them to Emby and plays them. The defaults suit most libraries. Change one at a time when you have a reason, then save; settings do not start a refresh by themselves. Existing saved values are not replaced by new defaults.</p>
+                        <h3>Discovery limits</h3>
+                        <dl>
+                            <dt>Max Station Count</dt>
+                            <dd>Limits how many different stations are newly found in each main category. Repeated appearances of the same station count once. The default is 500; leave it blank for no limit. A higher number can find more stations but takes longer. Existing allowed stations can remain, so the final total may be higher.</dd>
+                            <dt>Traversal depth limit</dt>
+                            <dd>Limits how many folder levels the plugin follows while looking for stations, starting at zero for the main category. The default is 10. Increase it if stations are missing deep in folders; larger values may take longer. Previously saved deeper folders can remain.</dd>
+                            <dt>Discovery deadline</dt>
+                            <dd>Sets how long the search for stations may run, not counting the time spent adding them to Emby. The default is 12 hours. If time runs out, the refresh stops; start it again manually. Saved search progress may be reused.</dd>
+                        </dl>
+                        <p>Reaching the station or folder limit produces a Limited result rather than a complete search. Allowed existing entries can be retained.</p>
+                        <h3>Request pacing &amp; retry</h3>
+                        <dl>
+                            <dt>API request interval</dt>
+                            <dd>Sets the minimum pause between requests to TuneIn. The default is 3 seconds. A longer pause reduces request frequency but makes searches slower.</dd>
+                            <dt>Maximum rate-limit wait per refresh</dt>
+                            <dd>When TuneIn asks the plugin to slow down, this limits the total time the refresh spends waiting for permission to try again. The default is 15 minutes. A longer wait may let a refresh recover but also delays its completion.</dd>
+                            <dt>Consecutive HTTP 429 retries</dt>
+                            <dd>How many times to retry in a row when TuneIn says too many requests have been made. The default is 6; zero means no retries. TuneIn's requested pauses and the total wait limit still apply.</dd>
+                        </dl>
+                        <h3>Import behavior</h3>
+                        <dl>
+                            <dt>Import deadline</dt>
+                            <dd>Sets how long each transfer of discovered entries into Emby may take, including preparation and checks. The default is 24 hours. <strong class="tuneInImportDeadlineWarning">If it expires, the refresh stops; a manual retry starts the transfer from the beginning.</strong></dd>
+                            <dt>Import during category discovery</dt>
+                            <dd>Off by default. This experimental option can make stations appear before the search finishes, but extra transfers can slow the refresh. Early imports require “Import Valid Results when catalog entries are skipped” and the current safety acknowledgement. If that setting is off, the notice offers to enable both; accepting also allows ordinary refreshes to import valid results when entries are skipped. Skipped entries can include whole branches and results remain Partial. Save settings to apply the choice. If you later turn Import Valid Results off, early imports stop, but the acknowledged experimental bridge remains enabled until you turn off discovery imports. A traversal guard only counts staged folders reached through an already-served parent and declines out-of-order reads to the normal browsing path. This reduces false completion but is not reliable request identity: unrelated parent-first reads can still be counted, while legitimate out-of-order reads can fail verification. TuneIn items and references such as playlists, favorites and history may be affected. Database and server compatibility are unverified.
+                                <p class="tuneInDiscoveryBackupWarning"><strong>Back up Emby, including library metadata and TuneIn configuration, before testing.</strong></p>
+                            </dd>
+                            <dt>First pass after entries</dt>
+                            <dd>Waits until at least this many entries have been found before the first early transfer. Default: 50.</dd>
+                            <dt>Minimum new entries between passes</dt>
+                            <dd>After an early transfer, waits for at least this many additional entries before another. Default: 500.</dd>
+                            <dt>Minimum growth between passes</dt>
+                            <dd>Also requires the new entries to reach this percentage of the previous transfer's entry count. Default: 25%. Both this and the new-entry minimum must be met.</dd>
+                            <dt>Minimum time between passes</dt>
+                            <dd>Also requires this much time to pass after the preceding transfer. Default: 45 seconds. Increasing it reduces repeated work.</dd>
+                            <dt>Maximum discovery-time passes per category</dt>
+                            <dd>Limits the number of early transfers for each main category. Default: 100. The normal final transfer is separate.</dd>
+                        </dl>
+                        <h3>Playback &amp; diagnostics</h3>
+                        <dl>
+                            <dt>Enable catalog identity diagnostics</dt>
+                            <dd>Off by default. Adds extra information to help investigate unexpectedly recreated stations or slow refreshes. It uses additional resources and folder names can be private, so review reports before sharing and turn it off afterward.</dd>
+                            <dt>Allow direct HLS playback</dt>
+                            <dd>Off by default. Allows Emby to play some stations whose stream format cannot go through the plugin's usual relay. Emby fetches those streams without the relay's public-address checks. Enable it only if needed and you trust your network.</dd>
+                        </dl>
+                    </article>
+                    <button is="emby-button" type="button" class="raised button-submit tuneInAdvancedGuideClose">Close guide</button>
+                </dialog>
+                <dialog class="tuneInRecoveryDialog artworkVerifyDialog" aria-labelledby="artworkVerifyTitle" aria-describedby="artworkVerifyText">
+                    <h3 id="artworkVerifyTitle">Verify artwork pack</h3>
+                    <p id="artworkVerifyText" class="artworkVerifyText"></p>
+                    <p>The pack will be uploaded, validated and scanned before you can review and approve installation. No installed artwork is replaced during verification.</p>
+                    <button is="emby-button" type="button" class="raised button-submit artworkVerifyStart">Verify pack</button>
+                    <button is="emby-button" type="button" class="raised button-submit artworkVerifyCancel">Cancel</button>
+                </dialog>
+                <dialog class="tuneInRecoveryDialog artworkStorageDialog" aria-labelledby="artworkStorageTitle" aria-describedby="artworkStorageError">
+                    <h3 id="artworkStorageTitle">Artwork storage is unavailable</h3>
+                    <p id="artworkStorageError" class="artworkStorageError"></p>
+                    <p>Continuing may fail. Upload validation and scanning remain in effect.</p>
+                    <button is="emby-button" type="button" class="raised button-submit artworkStorageContinue">Continue</button>
+                    <button is="emby-button" type="button" class="raised button-submit artworkStorageCancel">Cancel</button>
+                </dialog>
+                <dialog class="tuneInRecoveryDialog artworkConfirmDialog" aria-labelledby="artworkConfirmTitle">
+                    <h3 id="artworkConfirmTitle">Confirm artwork installation</h3>
+                    <p class="artworkConfirmText"></p>
+                    <p class="artworkConfirmError" role="alert"></p>
+                    <label class="artworkUnscannedLabel" hidden>
+                        <input type="checkbox" class="artworkApproveUnscanned" />
+                        <span>I approve installation without an antivirus scan.</span>
+                    </label>
+                    <button is="emby-button" type="button" class="raised button-submit emby-button artworkInstall">Install pack</button>
+                    <button is="emby-button" type="button" class="raised button-submit emby-button artworkDiscard">Cancel</button>
+                </dialog>
+                <dialog class="tuneInRecoveryDialog artworkRefreshDialog" aria-labelledby="artworkRefreshTitle">
+                    <h3 id="artworkRefreshTitle">Pack installed successfully. Refresh the affected categories now?</h3>
+                    <p class="artworkRefreshText"></p>
+                    <button is="emby-button" type="button" class="raised button-submit emby-button artworkRefreshNow">Refresh now</button>
+                    <button is="emby-button" type="button" class="raised button-submit emby-button artworkRefreshLater">Later</button>
+                </dialog>
+                <p class="tuneInPluginVersion" hidden></p>
+            </div>
+            <details class="tuneInSection tuneInNeutralPanel" open>
+            <summary class="browsingSummary" id="tuneInBrowsingTitle">Station Filtering</summary>
+            <fieldset class="configurationFields" aria-labelledby="tuneInBrowsingTitle" disabled>
+            <p>Choose categories and station selections for the TuneIn library.</p>
+            <p class="fieldDescription">Choose All or Selected only for each browser category. Open a selector to browse TuneIn choices and add selections when Selected only is active.</p>
+            <details class="tuneInSection">
+                <summary class="categoriesSummary">Audio Categories</summary>
+                <div class="categories tuneInSectionBox"></div>
+            </details>
+            <details class="tuneInSection">
+                <summary class="stationSelectionsSummary">Station Selections</summary>
+                <div class="tuneInSectionBox">
+                <div class="selectors tuneInSelectors"></div>
+                </div>
+            </details>
             </fieldset>
-            <button is="emby-button" type="submit" class="raised button-submit block fieldsets-item" disabled><span>Save</span></button>
+            </details>
+            <br />
+            <div>
+                <button is="emby-button" type="submit" class="raised button-submit tuneInSettingsSave block fieldsets-item" disabled><span>Save</span></button>
+            </div>
         </form>
+        <details class="tuneInSection tuneInNeutralPanel tuneInRefresh">
+            <summary class="refreshSummary"><span>Catalog Refresh</span> <span class="tuneInActivity refreshIndicator" hidden>Refreshing</span><span class="refreshSummaryState"></span><span class="refreshSummaryDetails"></span><span class="refreshOverall"></span></summary>
+            <p>Checks the saved TuneIn categories and updates the Emby library when needed.</p>
+                <p class="refreshStatus">Reading refresh status...</p>
+                <p class="tuneInScreenReaderOnly refreshAnnouncement" role="status" aria-live="polite"></p>
+                <dl class="refreshMetrics" aria-label="Current refresh metrics">
+                    <div><dt>Elapsed</dt><dd class="refreshElapsed">-</dd></div>
+                    <div><dt>Current work</dt><dd class="refreshWork">-</dd></div>
+                    <div><dt>Last progress</dt><dd class="refreshLastProgress">-</dd></div>
+                </dl>
+                <div class="tuneInRefreshActions">
+                    <button is="emby-button" type="button" class="raised button-submit refreshStart" disabled>Refresh all enabled categories</button>
+                    <button is="emby-button" type="button" class="raised button-submit refreshCancel" disabled>Cancel refresh</button>
+                </div>
+                <p class="refreshQueueNote" role="status" hidden></p>
+                <p class="refreshError" role="alert"></p>
+            <section class="tuneInLibraryRefresh" aria-labelledby="tuneInLibraryRefreshTitle">
+                <div class="tuneInLibraryRefreshHeading">
+                    <h3 class="libraryRefreshTitle" id="tuneInLibraryRefreshTitle">Category Refresh</h3>
+                    <a href="#tuneInRefreshGuide" class="tuneInGuideLink tuneInRefreshGuideLink" aria-label="Category refresh guidance">Guidance</a>
+                </div>
+                    <dialog id="tuneInRefreshGuide" class="tuneInRecoveryDialog tuneInGuideDialog" aria-labelledby="tuneInRefreshGuideTitle">
+                        <h2 id="tuneInRefreshGuideTitle">Refresh Guidance</h2>
+                        <p class="fieldDescription">Choose a refresh interval next to a category, then select Save above. Off keeps that category manual only. Schedules start after the first complete manual baseline.</p>
+                        <p class="fieldDescription">Distinct stations at the last category refresh. Latest discovery uses saved filters; Partial is a lower bound. In Emby checks the library and can show pre-import counts during discovery. On the first refresh, the shared import follows discovery; optional discovery-time imports may publish earlier. Not in latest discovery is unavailable for partial discoveries or failed inventory checks.</p>
+                        <button is="emby-button" type="button" class="raised button-submit tuneInRefreshGuideClose">Close guide</button>
+                    </dialog>
+                <p class="refreshCategoryNote tuneInDynamicNotice" role="status"></p>
+                <ul class="tuneInRefreshCategories" aria-label="Category refresh status"></ul>
+            </section>
+            <details class="tuneInSectionBox tuneInRefreshDetails">
+                <summary>Refresh details and private log</summary>
+                <p class="fieldDescription">Refresh all resumes interrupted work first, then enabled categories in this order: My Favorites, Local Radio, Music, By Language, By Location, Talk, Sports and Podcasts.</p>
+                <p class="refreshImportContents" hidden></p>
+                <details class="refreshPendingFolders" hidden>
+                    <summary>Unserved folder details</summary>
+                    <p class="fieldDescription">Advanced diagnostics: up to 50 folders per snapshot. Counts are direct listing contents, not confirmed database writes. Folder labels may be private; review before sharing. A folder not yet requested is not necessarily incomplete or faulty.</p>
+                    <pre class="refreshPendingFolderText" tabindex="0" aria-label="Unserved import folder details"></pre>
+                </details>
+                <p class="refreshDiagnosticsText" hidden></p>
+                <button is="emby-button" type="button" class="raised button-submit refreshLogButton" disabled>Retrieve refresh log</button>
+                <p class="refreshLogMessage" role="status"></p>
+                <p id="tuneInReportHint" class="fieldDescription" hidden>Reports (up to 64 KB) can contain private server details. Review before sharing. A new refresh or server restart clears the report.</p>
+                <pre class="refreshFailureLog" aria-label="Latest refresh diagnostic report" aria-describedby="tuneInReportHint" tabindex="0" hidden></pre>
+            </details>
+            <details class="tuneInSectionBox tuneInDiagnostics">
+                <summary>TuneIn plugin support (GitHub)</summary>
+                <p>Create a diagnostic pack to help troubleshoot the TuneIn plugin. Review it before sharing; <strong>nothing is uploaded automatically.</strong></p>
+                <p class="fieldDescription">Discovery, catalog refresh and imports only; playback, artwork and dashboard diagnostics are not included. Capture does not restart or stop a refresh or change settings. The private refresh log above remains separate.</p>
+                <p>Public catalog IDs can reveal regions or interests; redaction cannot guarantee anonymity. This reporting flow is for the Emby TuneIn plugin, not official TuneIn support.</p>
+                <div>
+                    <div class="diagnosticsHeading"><h3>1. Capture locally</h3><details class="tuneInHelp"><summary aria-label="Help: diagnostic pack contents">?</summary><div>Includes versions, run times and result codes, allowlisted settings, aggregate counts and bounded rejection examples. It excludes full configuration, raw exceptions, complete provider responses and the private server log.</div></details></div>
+                    <p>Capture a diagnostic pack on this server.</p>
+                    <p class="diagnosticsLatest" role="status">Reading latest refresh...</p>
+                    <p class="fieldDescription">Only the latest available refresh can be captured. Active runs are point-in-time snapshots; saved packs survive subsequent refreshes and server restarts.</p>
+                    <label class="emby-checkbox-label"><input is="emby-checkbox" type="checkbox" class="diagnosticsPublic" aria-describedby="diagnosticsPublicHint" /> <span>Include public TuneIn navigation IDs and supported filter/pagination values</span></label>
+                    <p id="diagnosticsPublicHint" class="fieldDescription">Off by default. These details may reveal regions or interests. Credentials, coordinates, favorites, stream URLs, private labels and local paths are never intentionally included.</p>
+                    <button is="emby-button" type="button" class="raised button-submit diagnosticsCapture" disabled>Capture redacted pack</button>
+                </div>
+                <div>
+                    <div class="diagnosticsHeading"><h3>2. Review and download</h3><details class="tuneInHelp"><summary aria-label="Help: diagnostic pack retention and deletion">?</summary><div>At most 5 packs, 256 KiB each and 1 MiB total. Packs expire after 7 days and are removed on the next diagnostics operation; oldest packs are also removed as needed to enforce storage limits. Deletion does not remove downloaded or shared copies.</div></details></div>
+                    <p>Review and download the pack. It may contain information about your listening interests or location.</p>
+                    <p class="fieldDescription">Local retention: up to 5 packs, 256 KiB each and 1 MiB total. Packs expire after 7 days and are removed on the next diagnostics operation.</p>
+                    <label for="diagnosticsPacks">Saved diagnostic pack</label>
+                    <select is="emby-select" id="diagnosticsPacks" class="diagnosticsPacks" disabled><option value="">Select a saved pack</option></select>
+                    <p class="diagnosticsPackHint" role="status"></p>
+                    <details class="diagnosticsPreviewDetails" hidden><summary>Diagnostic pack preview</summary>
+                        <p class="fieldDescription">The download contains this exact immutable redacted revision.</p>
+                        <pre class="diagnosticsPreview" tabindex="0" aria-label="Exact redacted diagnostic pack preview"></pre>
+                    </details>
+                    <div class="tuneInRefreshActions">
+                        <button is="emby-button" type="button" class="raised button-submit diagnosticsDownload" disabled>Download JSON pack</button>
+                        <button is="emby-button" type="button" class="raised button-submit diagnosticsDelete" disabled>Delete selected pack</button>
+                        <button is="emby-button" type="button" class="raised button-submit diagnosticsDeleteAll" disabled>Delete all packs</button>
+                    </div>
+                </div>
+                <div>
+                    <h3>3. Report an issue on GitHub (optional)</h3>
+                    <p>Resolved repository: <strong class="diagnosticsRepository">Unavailable</strong>. Reporting is disabled until an approved GitHub owner/repo is configured in <code>DiagnosticsIssueRepository</code>; see the plugin documentation. Sign in on GitHub, review the issue draft, attach the downloaded pack and submit it yourself.</p>
+                    <details class="diagnosticsDraftDetails" hidden><summary>GitHub issue draft preview</summary>
+                        <p>Title</p><pre class="diagnosticsDraftTitle" tabindex="0"></pre>
+                        <p>Body</p><pre class="diagnosticsDraftBody" tabindex="0"></pre>
+                    </details>
+                    <label class="emby-checkbox-label"><input is="emby-checkbox" type="checkbox" class="diagnosticsReviewed" aria-describedby="diagnosticsShareHint" disabled /> <span>I have reviewed this pack and issue draft, and understand the draft summary will be sent to GitHub when opened.</span></label>
+                    <p id="diagnosticsShareHint" class="fieldDescription">Review resets when the pack, revision or destination changes. The pack is not uploaded when opening the draft. No GitHub credentials are stored.</p>
+                    <button is="emby-button" type="button" class="raised button-submit diagnosticsOpen" disabled>Open GitHub issue draft</button>
+                </div>
+                <p class="diagnosticsMessage" role="status" aria-live="polite"></p>
+                <p><a class="diagnosticsDraftLink" target="_blank" rel="noopener noreferrer" hidden>Open the reviewed GitHub issue draft in a new tab</a></p>
+                <dialog class="tuneInRecoveryDialog diagnosticsDeleteDialog" aria-labelledby="diagnosticsDeleteTitle" aria-describedby="diagnosticsDeleteHint">
+                    <h3 id="diagnosticsDeleteTitle" class="diagnosticsDeleteTitle">Delete saved diagnostic pack?</h3>
+                    <p id="diagnosticsDeleteHint">This removes only local saved copies, not downloaded files or GitHub content.</p>
+                    <div class="tuneInRecoveryActions">
+                        <button is="emby-button" type="button" class="raised button-submit diagnosticsDeleteCancel" autofocus>Cancel</button>
+                        <button is="emby-button" type="button" class="raised button-submit diagnosticsDeleteConfirm">Delete pack</button>
+                    </div>
+                </dialog>
+            </details>
+            <dialog class="tuneInRecoveryDialog tuneInRefreshRecoveryDialog" aria-labelledby="tuneInRecoveryTitle" aria-describedby="tuneInRecoveryText">
+                <h3 id="tuneInRecoveryTitle">Choose which refresh runs first</h3>
+                <p id="tuneInRecoveryText" class="refreshRecoveryText"></p>
+                <form method="dialog" class="tuneInRecoveryActions">
+                    <button is="emby-button" type="button" class="raised button-submit refreshResumeFirst">Retry previous first</button>
+                    <button is="emby-button" type="button" class="raised button-submit refreshNewFirst">Prioritize new refresh</button>
+                    <button is="emby-button" type="submit" class="raised button-submit refreshDismiss" autofocus>Back</button>
+                </form>
+            </dialog>
+            <dialog class="tuneInRecoveryDialog channelScheduleDialog" aria-labelledby="tuneInChannelScheduleTitle" aria-describedby="tuneInChannelScheduleText">
+                <h3 id="tuneInChannelScheduleTitle">Emby's channel refresh is also scheduled</h3>
+                <p id="tuneInChannelScheduleText" class="channelScheduleText"></p>
+                <div class="tuneInRecoveryActions">
+                    <button is="emby-button" type="button" class="raised button-submit channelScheduleConfirm" autofocus>Keep Both Schedules</button>
+                    <button is="emby-button" type="button" class="raised button-submit channelScheduleAdjust">Adjust Schedule</button>
+                </div>
+            </dialog>
+        </details>
+        <details class="tuneInSection tuneInNeutralPanel">
+            <summary class="maintenanceSummary tuneInGuideSummary"><span>TuneIn Library Content Deletion</span> <span class="tuneInActivity maintenanceIndicator" role="status" hidden>Maintenance is active</span><a href="#tuneInDeletionGuide" class="tuneInGuideLink tuneInDeletionGuideLink" aria-label="Library content deletion guidance">Guidance</a></summary>
+            <div class="tuneInCleanupWarning">
+                <p>Cleanup removes generated folders and station entries from the Emby TuneIn channel; it does not remove the channel itself, settings, or media files.</p>
+                <p class="tuneInCleanupBackupWarning"><strong>Cleanup cannot be undone.</strong> Back up Emby and wait for a successful backup before removing any entries.</p>
+                <p>Playlists and other references may break.</p>
+                <label for="tuneInCleanupScope">Folders to remove</label>
+                <select is="emby-select" id="tuneInCleanupScope" class="cleanupScope">
+                    <option value="">Choose a category</option>
+                    <option value="station">One station entry</option>
+                    <option value="all">All categories</option>
+                    <option value="presets">My Favorites</option>
+                    <option value="local">Local Radio</option>
+                    <option value="music">Music</option>
+                    <option value="language">By Language</option>
+                    <option value="location">By Location</option>
+                    <option value="talk">Talk</option>
+                    <option value="sports">Sports</option>
+                    <option value="podcast">Podcasts</option>
+                </select>
+                <div class="cleanupStationFields inputContainer" hidden>
+                    <div class="tuneInFieldHeading">
+                    <label for="tuneInCleanupStationReference">Station name:</label>
+                    <details class="tuneInHelp"><summary aria-label="Help: station cleanup">?</summary>
+                        <div class="fieldDescription" id="tuneInCleanupStationHint">Enter part of the station name and select Find stations, then choose the entry to delete; its folder path shows where it appears. An Emby item ID or details URL also works. Preview verifies that it belongs to TuneIn. Only this entry and its retained snapshot placement are removed; other placements stay. No exclusion is saved, so future discovery may add it again.</div>
+                    </details>
+                    </div>
+                    <input is="emby-input" id="tuneInCleanupStationReference" class="cleanupStationReference" type="text" maxlength="2048" aria-describedby="tuneInCleanupStationHint" disabled />
+                    <div class="tuneInCleanupActions">
+                        <button is="emby-button" type="button" class="raised button-submit cleanupStationSearch" disabled>Find stations</button>
+                    </div>
+                    <p class="cleanupStationSearchStatus" role="status"></p>
+                    <div class="cleanupStationResults" role="list"></div>
+                </div>
+                <div class="tuneInCleanupActions">
+                    <button is="emby-button" type="button" class="raised button-submit backupStart" disabled>Backup Emby</button>
+                    <button is="emby-button" type="button" class="raised button-submit cleanupPreview" disabled>Preview cleanup</button>
+                    <button is="emby-button" type="button" class="raised button-submit cleanupCancel" disabled>Stop cleanup</button>
+                </div>
+                <p class="backupStatus" role="status"></p>
+                <div class="cleanupConfirmation" hidden>
+                    <p class="cleanupPreviewText" role="status"></p>
+                    <label class="emby-checkbox-label">
+                        <input type="checkbox" is="emby-checkbox" class="cleanupBackupVerified" />
+                        <span>I verified a successful backup.</span>
+                    </label>
+                    <div class="tuneInCleanupActions">
+                        <button is="emby-button" type="button" class="raised button-submit cleanupConfirm" disabled>Remove generated entries</button>
+                        <button is="emby-button" type="button" class="raised button-submit cleanupBack">Back</button>
+                    </div>
+                </div>
+                <p class="cleanupStatus" role="status"></p>
+                <p class="cleanupError" role="alert"></p>
+            </div>
+        </details>
+        <dialog id="tuneInDeletionGuide" class="tuneInRecoveryDialog tuneInGuideDialog" aria-labelledby="tuneInDeletionGuideTitle">
+            <h2 id="tuneInDeletionGuideTitle">Deletion Guidance</h2>
+            <p>For one category, compatible saved snapshots of other categories are retained. Refresh can recreate an enabled category; rebuilding it requires fresh discovery (configured limits apply) and may reconcile other categories from their saved snapshots. If multiple categories were cleaned, or no compatible baseline exists, Refresh all enabled categories may be required. Disable a category if it should stay absent.</p>
+            <button is="emby-button" type="button" class="raised button-submit tuneInDeletionGuideClose">Close guide</button>
+        </dialog>
+        </div>
+        </div>
     </div>
 </div>
