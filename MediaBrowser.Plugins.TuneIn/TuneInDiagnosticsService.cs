@@ -8,10 +8,12 @@ using MediaBrowser.Model.Logging;
 using MediaBrowser.Model.Services;
 using MediaBrowser.Model.Tasks;
 using System;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Linq;
 using System.Runtime.Serialization;
 using System.Security;
+using System.Threading.Tasks;
 using System.Xml;
 
 namespace MediaBrowser.Plugins.TuneIn
@@ -26,6 +28,30 @@ namespace MediaBrowser.Plugins.TuneIn
     {
         public string RunId { get; set; }
         public bool IncludePublicNavigation { get; set; }
+    }
+
+    [Route("/TuneIn/Diagnostics/Recording", "POST")]
+    [Authenticated(Roles = "Admin")]
+    public sealed class ChangeTuneInDiagnosticRecording : IReturn<TuneInOperationRecording[]>
+    {
+        public string Scope { get; set; }
+        public string Action { get; set; }
+    }
+
+    [Route("/TuneIn/Diagnostics/Recording/Capture", "POST")]
+    [Authenticated(Roles = "Admin")]
+    public sealed class CaptureTuneInOperationDiagnostics : IReturn<TuneInDiagnosticPreview>
+    {
+        public string Scope { get; set; }
+    }
+
+    [Route("/TuneIn/Diagnostics/Recording/Event", "POST")]
+    [Authenticated(Roles = "Admin")]
+    public sealed class RecordTuneInDashboardDiagnostic : IReturn<object>
+    {
+        public string Stage { get; set; }
+        public string Outcome { get; set; }
+        public int ElapsedMilliseconds { get; set; }
     }
 
     [Route("/TuneIn/Diagnostics/Pack", "GET")]
@@ -78,6 +104,17 @@ namespace MediaBrowser.Plugins.TuneIn
         private readonly string embyVersion;
         private readonly ILogger logger;
         private readonly Func<DateTime> clock;
+        private readonly TuneInOperationDiagnostics operations;
+        private static readonly ConcurrentDictionary<string, TuneInOperationDiagnostics> OperationStores =
+            new ConcurrentDictionary<string, TuneInOperationDiagnostics>(StringComparer.OrdinalIgnoreCase);
+        internal static TuneInOperationDiagnostics SharedOperations;
+        internal static void RecordOperation(string scope, string stage, string outcome, int elapsed, int? count = null)
+        {
+            var recorder = SharedOperations;
+            if (recorder == null) return;
+            try { recorder.EnqueueEvent(scope, stage, outcome, elapsed, count); }
+            catch (ArgumentException) { recorder.ReportInstrumentationError(); }
+        }
         public IRequest Request { get; set; }
 
         public TuneInDiagnosticsService(IHttpClient client, IApplicationHost host, IApplicationPaths paths,
@@ -86,10 +123,18 @@ namespace MediaBrowser.Plugins.TuneIn
                 new TuneInDiagnosticStore(Path.Combine(paths.PluginConfigurationsPath, "TuneInDiagnostics")),
                 () => Plugin.Instance.Configuration.DiagnosticsIssueRepository,
                 host.GetType().Assembly.GetName().Version?.ToString(), logs.GetLogger(nameof(TuneInDiagnosticsService)),
-                saveRepository: (value, expected) => Plugin.Instance.SaveDiagnosticsIssueRepository(value, expected)) { }
+                saveRepository: (value, expected) => Plugin.Instance.SaveDiagnosticsIssueRepository(value, expected),
+                operations: GetOperations(paths.PluginConfigurationsPath)) { }
+
+        private static TuneInOperationDiagnostics GetOperations(string root)
+        {
+            var path = Path.GetFullPath(Path.Combine(root, "TuneInRecordings"));
+            return SharedOperations = OperationStores.GetOrAdd(path, value => new TuneInOperationDiagnostics(value));
+        }
 
         internal TuneInDiagnosticsService(TuneInRefresh refresh, TuneInDiagnosticStore store, Func<string> repository,
-            string embyVersion, ILogger logger = null, Func<DateTime> clock = null, Action<string, string> saveRepository = null)
+            string embyVersion, ILogger logger = null, Func<DateTime> clock = null, Action<string, string> saveRepository = null,
+            TuneInOperationDiagnostics operations = null)
         {
             this.refresh = refresh ?? throw new ArgumentNullException(nameof(refresh));
             this.store = store ?? throw new ArgumentNullException(nameof(store));
@@ -98,6 +143,7 @@ namespace MediaBrowser.Plugins.TuneIn
             this.embyVersion = embyVersion;
             this.logger = logger;
             this.clock = clock ?? (() => DateTime.UtcNow);
+            this.operations = operations;
         }
 
         public object Get(GetTuneInDiagnostics request)
@@ -124,6 +170,19 @@ namespace MediaBrowser.Plugins.TuneIn
             }
             if (unreadable > 0)
                 logger?.Warn("TuneIn diagnostics skipped {0} saved pack(s) that this plugin version cannot read.", unreadable);
+            var recordings = Array.Empty<TuneInOperationRecording>();
+            var recordingError = operations?.Error;
+            var recordingStorageUnavailable = false;
+            if (operations != null)
+            {
+                try { recordings = operations.Status(); }
+                catch (Exception failure) when (StorageFailure(failure))
+                {
+                    logger?.Error("TuneIn recording storage failed ({0}).", failure.GetType().Name);
+                    recordingError = StorageError;
+                    recordingStorageUnavailable = true;
+                }
+            }
             var currentTime = clock();
             return new TuneInDiagnosticsStatus
             {
@@ -131,8 +190,53 @@ namespace MediaBrowser.Plugins.TuneIn
                 Repository = destination, SavedRepository = saved,
                 ReportingError = error, StorageError = storageError, UnreadablePacks = unreadable,
                 StorageErrorCode = storageError == null ? null : "StorageUnavailable",
-                HasStoredPacks = hasStoredPacks, FutureDatedPacks = packs.Count(pack => pack.CapturedUtc > currentTime)
+                HasStoredPacks = hasStoredPacks, FutureDatedPacks = packs.Count(pack => pack.CapturedUtc > currentTime),
+                Recordings = recordings, RecordingError = recordingError, RecordingStorageUnavailable = recordingStorageUnavailable
             };
+        }
+
+        public async Task<object> Post(ChangeTuneInDiagnosticRecording request)
+        {
+            EnsureAdmin();
+            if (operations == null) throw new InvalidOperationException("Operation diagnostics are unavailable.");
+            return await operations.Dispatch(() => Storage(() =>
+            {
+                if (request.Action == "start") operations.Start(request.Scope);
+                else if (request.Action == "stop") operations.Stop(request.Scope);
+                else if (request.Action == "delete") operations.Delete(request.Scope);
+                else if (request.Action == "delete_all") operations.DeleteAll();
+                else throw new ArgumentException("Select start, stop or delete.");
+                return operations.Status();
+            })).ConfigureAwait(false);
+        }
+
+        public async Task<object> Post(CaptureTuneInOperationDiagnostics request)
+        {
+            EnsureAdmin();
+            if (operations == null) throw new InvalidOperationException("Operation diagnostics are unavailable.");
+            return await operations.Dispatch(() => Storage(() =>
+            {
+                if (!TuneInOperationDiagnostics.ValidScope(request.Scope))
+                    throw new ArgumentException("Select a valid diagnostic scope.");
+                var recording = operations.Status().SingleOrDefault(item => item.Scope == request.Scope);
+                if (recording == null || recording.State == "recording" || recording.State == "clock_error")
+                    throw new InvalidOperationException("Stop the recording before capturing a pack.");
+                var pack = new TuneInDiagnosticPack
+                {
+                    SchemaVersion = 2, Id = Guid.NewGuid().ToString("N"), CapturedUtc = clock(),
+                    PluginVersion = typeof(Plugin).Assembly.GetName().Version.ToString(),
+                    EmbyVersion = Version.TryParse(embyVersion, out var version) ? version.ToString() : null,
+                    Operation = recording
+                };
+                return WithDraft(store.Save(pack));
+            })).ConfigureAwait(false);
+        }
+
+        public object Post(RecordTuneInDashboardDiagnostic request)
+        {
+            EnsureAdmin();
+            if (operations == null) throw new InvalidOperationException("Operation diagnostics are unavailable.");
+            return new { Accepted = operations.EnqueueEvent("dashboard", request.Stage, request.Outcome, request.ElapsedMilliseconds) };
         }
 
         public object Post(SaveTuneInDiagnosticRepository request)
@@ -187,10 +291,11 @@ namespace MediaBrowser.Plugins.TuneIn
             preview.Repository = Destination(out var error);
             preview.ReportingError = error;
             if (error != null) return preview;
-            preview.DraftTitle = "[TuneIn diagnostics] " + preview.Category + " refresh - " + preview.State;
-            preview.DraftBody = "## Refresh diagnostic summary\n"
+            var refresh = preview.Scope == "catalog";
+            preview.DraftTitle = "[TuneIn diagnostics] " + preview.Category + (refresh ? " refresh - " : " - ") + preview.State;
+            preview.DraftBody = (refresh ? "## Refresh diagnostic summary\n" : "## Diagnostic summary\n")
                 + "Category: " + preview.Category + "\nResult: " + preview.State
-                + "\nPublic navigation details: " + (preview.PublicNavigationIncluded ? "included; review before sharing" : "excluded")
+                + (refresh ? "\nPublic navigation details: " + (preview.PublicNavigationIncluded ? "included; review before sharing" : "excluded") : "")
                 + "\nPack revision: " + preview.Revision
                 + "\n\n## What happened?\nDescribe the expected and actual behavior here."
                 + "\n\n## Diagnostic pack\nAttach the downloaded redacted JSON pack after reviewing it."

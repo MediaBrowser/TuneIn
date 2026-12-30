@@ -18,6 +18,20 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
         [InlineData("en")]
         [InlineData("DE")]
         [InlineData("ja")]
+        [InlineData("nl")]
+        [InlineData("fr")]
+        [InlineData("hi")]
+        [InlineData("it")]
+        [InlineData("ko")]
+        [InlineData("pt-pt")]
+        [InlineData("ru")]
+        [InlineData("zh-cn")]
+        [InlineData("zh-hans")]
+        [InlineData("es")]
+        [InlineData("sv")]
+        [InlineData("zh-tw")]
+        [InlineData("zh-hant")]
+        [InlineData("tr")]
         public void BundledCatalogsAreAvailable(string locale)
         {
             using (var stream = TuneInLocalizationService.OpenBundledCatalog(locale))
@@ -28,7 +42,7 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
         [Theory]
         [InlineData("../en")]
         [InlineData("en.json")]
-        [InlineData("fr")]
+        [InlineData("zz")]
         [InlineData("")]
         public void InvalidOrUnavailableCatalogsAreRejected(string locale)
         {
@@ -48,7 +62,14 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
         [Theory]
         [InlineData("de-CH", "de")]
         [InlineData("ja-JP", "ja")]
-        [InlineData("fr-CA", "en")]
+        [InlineData("fr-CA", "fr")]
+        [InlineData("pt-PT", "pt-pt")]
+        [InlineData("pt-BR", "en")]
+        [InlineData("zh-CN", "zh-cn")]
+        [InlineData("zh-TW", "zh-tw")]
+        [InlineData("zh-Hans-CN", "zh-hans")]
+        [InlineData("zh-Hant-TW", "zh-hant")]
+        [InlineData("zh-Hani-CN", "en")]
         public void CatalogEndpointFallsBackToBundledLanguageOrEnglish(string requested, string expected)
         {
             byte[] expectedBytes;
@@ -98,7 +119,7 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                         (unused, bytes, type, headers) => response = bytes.ToArray())
                     .Returns("ok");
                 var service = new TuneInLocalizationService(factory.Object, store) { Request = request };
-                Assert.Equal("ok", service.Get(new GetTuneInLocalization { Locale = "zh-Hant-TW" }));
+                Assert.Equal("ok", service.Get(new GetTuneInLocalization { Locale = "zh-Hani-CN" }));
                 Assert.Equal("en", TuneInLocalizationStore.Parse(response).Locale);
             }
             finally
@@ -163,6 +184,20 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
         [Theory]
         [InlineData("de")]
         [InlineData("ja")]
+        [InlineData("nl")]
+        [InlineData("fr")]
+        [InlineData("hi")]
+        [InlineData("it")]
+        [InlineData("ko")]
+        [InlineData("pt-pt")]
+        [InlineData("ru")]
+        [InlineData("zh-cn")]
+        [InlineData("zh-hans")]
+        [InlineData("es")]
+        [InlineData("sv")]
+        [InlineData("zh-tw")]
+        [InlineData("zh-hant")]
+        [InlineData("tr")]
         public void BundledTranslationsPassServerValidation(string locale)
         {
             byte[] Read(string name)
@@ -177,6 +212,11 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             var english = TuneInLocalizationStore.Parse(Read("en"));
             var store = new TuneInLocalizationStore(null, english.Strings);
             store.Validate(locale, Read(locale));
+            var translated = TuneInLocalizationStore.Parse(Read(locale));
+            foreach (var key in new[] { "overlap.hint", "overlap.guide", "changes.title", "changes.selections.label",
+                "changes.selections.text", "changes.names.label", "changes.names.text", "changes.cancel.label",
+                "changes.cancel.text", "changes.recovery.label", "changes.recovery.text" })
+                Assert.True(translated.Strings.ContainsKey(key), locale + " is missing " + key);
         }
 
     }

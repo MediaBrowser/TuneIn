@@ -343,7 +343,7 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
         }
 
         [Fact]
-        public async Task ConfirmedCleanupBlocksRefreshAndWritesAndClearsDurableReplayBeforeDeletion()
+        public async Task ConfirmedCleanupBlocksRecoveryAndWritesBeforeDeletion()
         {
             var fixture = new Fixture();
             fixture.Add(2, 1, fixture.SignedId());
@@ -380,6 +380,9 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                 Assert.Throws<InvalidOperationException>(() => refresh.StartCleanup(expiry.Token));
                 var preview = refresh.PreviewCleanup();
                 Assert.Throws<InvalidOperationException>(() => refresh.StartCleanup("wrong"));
+                Assert.Throws<InvalidOperationException>(() => refresh.StartCleanup(preview.Token));
+                Assert.NotNull(store.ReadRecovery());
+                store.ClearRecovery();
                 Assert.Equal("Running", refresh.StartCleanup(preview.Token).Cleanup.State);
                 Assert.True(settings.IsLocked);
                 Assert.True(await Task.Run(() => entered.Wait(TimeSpan.FromSeconds(5))));

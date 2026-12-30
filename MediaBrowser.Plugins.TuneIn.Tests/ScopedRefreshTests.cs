@@ -26,6 +26,94 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
     public sealed class ScopedRefreshTests
     {
         [Fact]
+        public void UnreadableIdentityStateLeavesStatusAvailableAndBlocksCatalogUntilRestart()
+        {
+            var path = Path.Combine(Path.GetTempPath(), "tunein-unreadable-" + Guid.NewGuid().ToString("N") + ".xml");
+            var config = new PluginConfiguration { SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true };
+            var directory = new TuneInDirectory(() => config, (_, _) => throw new InvalidOperationException());
+            var store = new TuneInRefreshStore(path);
+            var channel = new TuneInChannel(directory);
+            var snapshot = directory.Snapshot();
+            var id = directory.Register(snapshot, new NavigationEntry { Category = "talk", StationId = "s1", Name = "Radio" });
+            try
+            {
+                store.Write(new TuneInRefreshCheckpoint { ConfigurationKey = snapshot.Key });
+                var backup = File.ReadAllBytes(path);
+                File.WriteAllText(path, "<broken");
+                Assert.NotNull(directory.LoadItemKeys(store));
+                using (var refresh = new TuneInRefresh(directory, store, () => channel,
+                    (_, _, _, _, _) => throw new InvalidOperationException(),
+                    (_, _, _, _) => throw new InvalidOperationException(), null))
+                {
+                    Assert.True(refresh.Status().IdentityStateUnavailable);
+                    Assert.Throws<InvalidOperationException>(() => directory.Resolve(directory.Snapshot(), id));
+                    Assert.Throws<InvalidOperationException>(() => refresh.Start("talk"));
+                    Assert.Throws<InvalidOperationException>(() => refresh.PreviewCleanup());
+                    var updated = false;
+                    Assert.Throws<InvalidOperationException>(() => refresh.UpdateConfiguration(() => updated = true));
+                    Assert.False(updated);
+                    Assert.Equal("<broken", File.ReadAllText(path));
+                    File.WriteAllBytes(path, backup);
+                    Assert.Throws<InvalidOperationException>(() => refresh.Start("talk"));
+                }
+                var restarted = new TuneInDirectory(() => config, (_, _) => throw new InvalidOperationException());
+                Assert.Null(restarted.LoadItemKeys(store));
+                Assert.Equal("s1", restarted.Resolve(restarted.Snapshot(), id).StationId);
+            }
+            finally { store.Clear(); }
+        }
+
+        [Fact]
+        public void LockedIdentityStateBlocksCatalogWithoutModifyingCheckpoint()
+        {
+            var path = Path.Combine(Path.GetTempPath(), "tunein-locked-" + Guid.NewGuid().ToString("N") + ".xml");
+            var config = new PluginConfiguration { SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true };
+            var directory = new TuneInDirectory(() => config, (_, _) => throw new InvalidOperationException());
+            var store = new TuneInRefreshStore(path);
+            try
+            {
+                store.Write(new TuneInRefreshCheckpoint { ConfigurationKey = directory.Snapshot().Key });
+                var before = File.ReadAllBytes(path);
+                using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                {
+                    Assert.IsAssignableFrom<IOException>(directory.LoadItemKeys(store));
+                    Assert.True(directory.IdentityStateUnavailable);
+                    Assert.Throws<InvalidOperationException>(() => directory.Register(directory.Snapshot(),
+                        new NavigationEntry { Category = "talk", StationId = "s1", Name = "Radio" }));
+                }
+                Assert.Equal(before, File.ReadAllBytes(path));
+            }
+            finally { store.Clear(); }
+        }
+
+        [Fact]
+        public void SettingsFailureWithUnreadableCheckpointBlocksIdentityAndPreservesOriginalError()
+        {
+            var path = Path.Combine(Path.GetTempPath(), "tunein-save-corrupt-" + Guid.NewGuid().ToString("N") + ".xml");
+            var config = new PluginConfiguration { SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true };
+            var directory = new TuneInDirectory(() => config, (_, _) => throw new InvalidOperationException());
+            var store = new TuneInRefreshStore(path);
+            var channel = new TuneInChannel(directory);
+            try
+            {
+                store.Write(new TuneInRefreshCheckpoint { ConfigurationKey = directory.Snapshot().Key });
+                using var refresh = new TuneInRefresh(directory, store, () => channel,
+                    (_, _, _, _, _) => throw new InvalidOperationException(),
+                    (_, _, _, _) => throw new InvalidOperationException(), null);
+                var error = Assert.Throws<InvalidOperationException>(() => refresh.UpdateConfiguration(() =>
+                {
+                    File.WriteAllText(path, "<broken");
+                    throw new InvalidOperationException("save failed");
+                }));
+                Assert.Equal("save failed", error.Message);
+                Assert.True(refresh.Status().IdentityStateUnavailable);
+                Assert.Throws<InvalidOperationException>(() => refresh.Start("talk"));
+                Assert.Equal("<broken", File.ReadAllText(path));
+            }
+            finally { store.Clear(); }
+        }
+
+        [Fact]
         public void RefreshStatusReportsRunningPluginVersionAndCommit()
         {
             var status = new TuneInRefreshStatus();
@@ -275,6 +363,175 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             Assert.True(translatedRoot.PreserveRootName);
         }
 
+        [Fact]
+        public async Task ProviderNameVariantsOfOneStationReconcileInsteadOfBecomingUserEdits()
+        {
+            var config = new PluginConfiguration { SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true };
+            var directory = new TuneInDirectory(() => config, (_, _) => throw new InvalidOperationException());
+            var snapshot = directory.Snapshot();
+            var library = new Mock<ILibraryManager>();
+            ConfigureLibraryIdentity(library);
+            var channel = new TuneInChannel(directory, library: library.Object);
+            var root = channel.GetCategoryRoot(snapshot, "talk");
+            const string al = "Station (Huntsville, AL)", tn = "Station (Huntsville, TN)";
+            var alId = directory.Register(snapshot, new NavigationEntry { Category = "talk", StationId = "s1", Name = al });
+            var tnId = directory.Register(snapshot, new NavigationEntry { Category = "talk", StationId = "s1", Name = tn });
+            var genreId = directory.Register(snapshot, new NavigationEntry
+                { Category = "talk", Name = "Genre", Request = DirectoryRequest.ParseLink("https://opml.radiotime.com/Browse.ashx?id=c1") });
+            var renamed = new MediaBrowser.Controller.Entities.Audio.Audio
+                { InternalId = 3, ParentId = 2, ExternalId = alId, Name = tn };
+            var browsed = new MediaBrowser.Controller.Entities.Audio.Audio
+                { InternalId = 5, ParentId = 4, ExternalId = alId, Name = al };
+            var storedRoot = new Folder { InternalId = 2, ParentId = 1, ExternalId = root.Id, Name = root.Name };
+            var genre = new Folder { InternalId = 4, ParentId = 2, ExternalId = genreId, Name = "Genre" };
+            library.Setup(api => api.GetItemList(It.IsAny<InternalItemsQuery>(), It.IsAny<CancellationToken>()))
+                .Returns((InternalItemsQuery query, CancellationToken _) => query.IncludeItemTypes?.Contains(nameof(Channel)) == true
+                    ? new BaseItem[] { new Channel { InternalId = 1, Name = "TuneIn" } }
+                    : query.Recursive ? new BaseItem[] { renamed, genre, browsed }
+                    : new BaseItem[] { storedRoot });
+            var previous = new TuneInCategorySnapshot
+            {
+                Category = "talk", RootId = root.Id,
+                Folders = new List<TuneInFolderSnapshot>
+                {
+                    new TuneInFolderSnapshot { Id = root.Id, Items = new List<TuneInItemSnapshot>
+                    {
+                        new TuneInItemSnapshot { Id = alId, Name = tn, ManagedName = tn, Type = "Media", ContentType = "Song", MediaType = "Audio" },
+                        new TuneInItemSnapshot { Id = genreId, Name = "Genre", Type = "Folder", ContentType = "Song", MediaType = "Audio" }
+                    } },
+                    new TuneInFolderSnapshot { Id = genreId }
+                }
+            };
+            var staged = await TuneInStagedImport.DiscoverAsync(channel, root,
+                new TuneInCatalogueSession(null, TimeSpan.FromMinutes(1), () => DateTime.UtcNow), CancellationToken.None,
+                (id, _, _, _) => Task.FromResult(new ChannelItemResult { Items = id == root.Id
+                    ? new List<ChannelItemInfo>
+                    {
+                        new ChannelItemInfo { Id = tnId, Name = tn, Type = ChannelItemType.Media },
+                        new ChannelItemInfo { Id = genreId, Name = "Genre", Type = ChannelItemType.Folder }
+                    }
+                    : new List<ChannelItemInfo> { new ChannelItemInfo { Id = alId, Name = al, Type = ChannelItemType.Media } } }),
+                null, null, (_, _) => false);
+            TuneInCategorySnapshot Refresh(TuneInCategorySnapshot saved)
+            {
+                var inventory = channel.ReadCategorySnapshot(snapshot, "talk", CancellationToken.None, saved);
+                Assert.All(inventory.Folders.SelectMany(folder => folder.Items), item => Assert.False(item.PreserveName));
+                var merged = staged.MergeRetainedCategory("talk", inventory, id => directory.MembershipKey(snapshot, id), false,
+                    id => directory.Resolve(snapshot, id).Name);
+                TuneInStagedImport.ReconcileExistingNames(merged,
+                    channel.ReadCategorySnapshot(snapshot, "talk", CancellationToken.None, saved));
+                return merged;
+            }
+
+            var first = Refresh(previous);
+            var placements = first.Folders.SelectMany(folder => folder.Items).Where(item => item.Type == "Media").ToArray();
+            Assert.Equal(2, placements.Length);
+            Assert.All(placements, item => { Assert.Equal(al, item.Name); Assert.True(item.ForceUpdate); });
+            renamed.Name = al;
+            var second = Refresh(first);
+            Assert.All(second.Folders.SelectMany(folder => folder.Items).Where(item => item.Type == "Media"),
+                item => Assert.Equal(al, item.Name));
+
+            // An edit to one folder's copy stays on that copy, across later imports too.
+            renamed.Name = "My station";
+            renamed.IsLocked = true;
+            var third = second;
+            for (var import = 0; import < 2; import++)
+            {
+                var inventory = channel.ReadCategorySnapshot(snapshot, "talk", CancellationToken.None, third);
+                var merged = staged.MergeRetainedCategory("talk", inventory, id => directory.MembershipKey(snapshot, id), false,
+                    id => directory.Resolve(snapshot, id).Name);
+                TuneInStagedImport.ReconcileExistingNames(merged,
+                    channel.ReadCategorySnapshot(snapshot, "talk", CancellationToken.None, third));
+                var edited = Assert.Single(merged.Folders.Single(folder => folder.Id == root.Id).Items, item => item.Type == "Media");
+                Assert.Equal("My station", edited.Name);
+                Assert.True(edited.PreserveName);
+                var other = Assert.Single(merged.Folders.Single(folder => folder.Id == genreId).Items);
+                Assert.Equal(al, other.Name);
+                Assert.False(other.PreserveName);
+                third = merged;
+            }
+        }
+
+        [Theory]
+        [InlineData("Other", true, false)]
+        [InlineData("Original", true, false)]
+        [InlineData("Original", false, true)]
+        public void ConflictingDuplicateMetadataStopsImportBeforeSelectingAStoredName(
+            string otherName, bool preserveName, bool lockName)
+        {
+            var target = new TuneInCategorySnapshot
+            {
+                Folders = new List<TuneInFolderSnapshot>
+                {
+                    new TuneInFolderSnapshot
+                    {
+                        Items = new List<TuneInItemSnapshot>
+                        {
+                            new TuneInItemSnapshot { Id = "station", Name = "Discovered" }
+                        }
+                    }
+                }
+            };
+            var inventory = new TuneInCategorySnapshot
+            {
+                Folders = new List<TuneInFolderSnapshot>
+                {
+                    new TuneInFolderSnapshot
+                    {
+                        Items = new List<TuneInItemSnapshot>
+                        {
+                            new TuneInItemSnapshot { Id = "station", Name = "Original" },
+                            new TuneInItemSnapshot
+                            {
+                                Id = "station", Name = otherName, PreserveName = preserveName,
+                                LockedFields = lockName ? new[] { MetadataFields.Name } : Array.Empty<MetadataFields>()
+                            }
+                        }
+                    }
+                }
+            };
+
+            var error = Assert.Throws<InvalidOperationException>(
+                () => TuneInStagedImport.ReconcileExistingNames(target, inventory));
+            Assert.Contains("ambiguous", error.Message);
+            Assert.Equal("Discovered", target.Folders[0].Items[0].Name);
+        }
+
+        [Fact]
+        public void EquivalentDuplicateLockedFieldsDoNotBlockImport()
+        {
+            var target = new TuneInCategorySnapshot
+            {
+                Folders = new List<TuneInFolderSnapshot>
+                {
+                    new TuneInFolderSnapshot
+                    {
+                        Items = new List<TuneInItemSnapshot> { new TuneInItemSnapshot { Id = "station", Name = "Discovered" } }
+                    }
+                }
+            };
+            var inventory = new TuneInCategorySnapshot
+            {
+                Folders = new List<TuneInFolderSnapshot>
+                {
+                    new TuneInFolderSnapshot
+                    {
+                        Items = new List<TuneInItemSnapshot>
+                        {
+                            new TuneInItemSnapshot { Id = "station", Name = "Original",
+                                LockedFields = new[] { MetadataFields.Name, MetadataFields.Overview } },
+                            new TuneInItemSnapshot { Id = "station", Name = "Original",
+                                LockedFields = new[] { MetadataFields.Overview, MetadataFields.Name } }
+                        }
+                    }
+                }
+            };
+
+            TuneInStagedImport.ReconcileExistingNames(target, inventory);
+            Assert.Equal(2, Assert.Single(Assert.Single(target.Folders).Items).LockedFields.Length);
+        }
+
         [Theory]
         [InlineData(4, false)]
         [InlineData(5, true)]
@@ -309,6 +566,199 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                         new Folder { InternalId = 3, ParentId = 1, ExternalId = root.Id } });
             Assert.Throws<InvalidOperationException>(() => channel.ReadCategorySnapshot(snapshot, "talk", CancellationToken.None,
                 requireExactInventory: true));
+        }
+
+        [Theory]
+        [InlineData(false, false, "name", false)]
+        [InlineData(false, false, "locked", false)]
+        [InlineData(false, false, "fields", false)]
+        [InlineData(true, false, "name", false)]
+        [InlineData(true, false, "locked", false)]
+        [InlineData(true, false, "fields", false)]
+        [InlineData(false, true, "name", false)]
+        [InlineData(false, true, "locked", false)]
+        [InlineData(false, true, "fields", false)]
+        [InlineData(true, true, "name", false)]
+        [InlineData(true, true, "locked", false)]
+        [InlineData(true, true, "fields", false)]
+        [InlineData(false, false, "none", false)]
+        [InlineData(true, true, "none", false)]
+        [InlineData(false, false, "name", true)]
+        [InlineData(false, false, "locked", true)]
+        [InlineData(false, false, "fields", true)]
+        [InlineData(true, false, "name", true)]
+        [InlineData(false, false, "none", true)]
+        public void StoredInventoryChecksDuplicateMetadata(bool exact, bool duplicateRoot, string conflict, bool distinctInternalId)
+        {
+            var config = new PluginConfiguration { SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true };
+            var directory = new TuneInDirectory(() => config, (_, __) => throw new InvalidOperationException());
+            var snapshot = directory.Snapshot();
+            var library = new Mock<ILibraryManager>();
+            ConfigureLibraryIdentity(library);
+            var channel = new TuneInChannel(directory, library: library.Object);
+            var rootId = channel.GetCategoryRoot(snapshot, "talk").Id;
+            var stationId = directory.Register(snapshot,
+                new NavigationEntry { Category = "talk", StationId = "s1", Name = "Radio" });
+            var root = new Folder { InternalId = 2, ParentId = 1, ExternalId = rootId, Name = "Talk" };
+            var station = new MediaBrowser.Controller.Entities.Audio.Audio
+                { InternalId = 3, ParentId = 2, ExternalId = stationId, Name = "Radio" };
+            BaseItem duplicate = duplicateRoot
+                ? (BaseItem)new Folder { InternalId = 2, ParentId = 1, ExternalId = rootId, Name = "Talk" }
+                : new MediaBrowser.Controller.Entities.Audio.Audio
+                    { InternalId = distinctInternalId ? 4 : 3, ParentId = 2, ExternalId = stationId, Name = "Radio" };
+            if (conflict == "name") duplicate.Name = "Edited";
+            if (conflict == "locked") duplicate.IsLocked = true;
+            if (conflict == "fields") duplicate.LockedFields = new[] { MetadataFields.Name };
+            library.Setup(api => api.GetItemList(It.IsAny<InternalItemsQuery>(), It.IsAny<CancellationToken>()))
+                .Returns((InternalItemsQuery query, CancellationToken _) =>
+                {
+                    if (query.IncludeItemTypes?.Contains(nameof(Channel)) == true)
+                        return new BaseItem[] { new Channel { InternalId = 1, Name = "TuneIn" } };
+                    if (!query.Recursive) return new BaseItem[] { root };
+                    return new[] { station, duplicate };
+                });
+
+            if (conflict == "none")
+            {
+                var saved = channel.ReadCategorySnapshot(snapshot, "talk", CancellationToken.None, requireExactInventory: exact);
+                Assert.Equal("Radio", Assert.Single(Assert.Single(saved.Folders).Items).Name);
+            }
+            else
+            {
+                var error = Assert.Throws<InvalidOperationException>(() =>
+                    channel.ReadCategorySnapshot(snapshot, "talk", CancellationToken.None, requireExactInventory: exact));
+                Assert.Contains("ambiguous", error.Message);
+            }
+        }
+
+        [Theory]
+        [InlineData("name")]
+        [InlineData("managedName")]
+        [InlineData("preserveName")]
+        [InlineData("lockedFields")]
+        [InlineData("image")]
+        [InlineData("mediaType")]
+        [InlineData("contentType")]
+        [InlineData("type")]
+        [InlineData("forceUpdate")]
+        [InlineData("none")]
+        public void StoredInventoryRejectsConflictingSavedMetadataBeforeSelectingARow(string conflict)
+        {
+            var config = new PluginConfiguration { SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true };
+            var directory = new TuneInDirectory(() => config, (_, __) => throw new InvalidOperationException());
+            var snapshot = directory.Snapshot();
+            var library = new Mock<ILibraryManager>();
+            ConfigureLibraryIdentity(library);
+            var channel = new TuneInChannel(directory, library: library.Object);
+            var rootId = channel.GetCategoryRoot(snapshot, "talk").Id;
+            var stationId = directory.Register(snapshot,
+                new NavigationEntry { Category = "talk", StationId = "s1", Name = "Radio" });
+            var root = new Folder { InternalId = 2, ParentId = 1, ExternalId = rootId, Name = "Talk" };
+            var station = new MediaBrowser.Controller.Entities.Audio.Audio
+                { InternalId = 3, ParentId = 2, ExternalId = stationId, Name = "Radio" };
+            library.Setup(api => api.GetItemList(It.IsAny<InternalItemsQuery>(), It.IsAny<CancellationToken>()))
+                .Returns((InternalItemsQuery query, CancellationToken _) =>
+                    query.IncludeItemTypes?.Contains(nameof(Channel)) == true
+                        ? new BaseItem[] { new Channel { InternalId = 1, Name = "TuneIn" } }
+                        : query.Recursive ? new BaseItem[] { station } : new BaseItem[] { root });
+            TuneInItemSnapshot Item() => new TuneInItemSnapshot
+            {
+                Id = stationId, Name = "Radio", ManagedName = "Radio", Type = "Media",
+                MediaType = "Audio", ContentType = "Song", ImageUrl = "first"
+            };
+            var first = Item();
+            var second = Item();
+            switch (conflict)
+            {
+                case "name": second.Name = "Edited"; break;
+                case "managedName": second.ManagedName = "Other"; break;
+                case "preserveName": second.PreserveName = true; break;
+                case "lockedFields": second.LockedFields = new[] { MetadataFields.Name }; break;
+                case "image": second.ImageUrl = "second"; break;
+                case "mediaType": second.MediaType = "Other"; break;
+                case "contentType": second.ContentType = "Other"; break;
+                case "type": second.Type = "Folder"; break;
+                case "forceUpdate": second.ForceUpdate = true; break;
+                case "none": second.LockedFields = Array.Empty<MetadataFields>(); break;
+            }
+            var previous = new TuneInCategorySnapshot
+            {
+                Folders = new List<TuneInFolderSnapshot>
+                {
+                    new TuneInFolderSnapshot { Id = rootId, Items = new List<TuneInItemSnapshot> { first, second } }
+                }
+            };
+
+            if (conflict == "none")
+            {
+                var saved = channel.ReadCategorySnapshot(snapshot, "talk", CancellationToken.None, previous);
+                Assert.Equal("first", Assert.Single(Assert.Single(saved.Folders).Items).ImageUrl);
+            }
+            else
+            {
+                var error = Assert.Throws<InvalidOperationException>(() =>
+                    channel.ReadCategorySnapshot(snapshot, "talk", CancellationToken.None, previous));
+                Assert.Contains("ambiguous", error.Message);
+            }
+        }
+
+        [Fact]
+        public async Task ConflictingStoredMetadataStopsRefreshBeforeHostImport()
+        {
+            var config = new PluginConfiguration { SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true };
+            var version = 1;
+            var directory = new TuneInDirectory(() => config, (_, __) =>
+                Task.FromResult(XDocument.Parse($"<opml><body><outline type='audio' guide_id='s{version}' text='Radio'/></body></opml>")));
+            var library = new Mock<ILibraryManager>();
+            ConfigureLibraryIdentity(library);
+            BaseItem root = null;
+            BaseItem station = null;
+            var conflicting = false;
+            library.Setup(api => api.GetItemList(It.IsAny<InternalItemsQuery>(), It.IsAny<CancellationToken>()))
+                .Returns((InternalItemsQuery query, CancellationToken _) =>
+                {
+                    if (query.IncludeItemTypes?.Contains(nameof(Channel)) == true)
+                        return new BaseItem[] { new Channel { InternalId = 1, Name = "TuneIn" } };
+                    if (!query.Recursive) return root == null ? Array.Empty<BaseItem>() : new[] { root };
+                    if (station == null) return Array.Empty<BaseItem>();
+                    return conflicting
+                        ? new[] { station, new MediaBrowser.Controller.Entities.Audio.Audio
+                            { InternalId = station.InternalId, ParentId = station.ParentId, ExternalId = station.ExternalId, Name = "Edited" } }
+                        : new[] { station };
+                });
+            var channel = new TuneInChannel(directory, library: library.Object);
+            var store = new TuneInRefreshStore(Path.Combine(Path.GetTempPath(), $"tunein-conflicting-inventory-{Guid.NewGuid():N}.xml"));
+            var imports = 0;
+            try
+            {
+                using var refresh = new TuneInRefresh(directory, store, () => channel,
+                    (c, folder, session, strict, token) => c.GetRefreshChannelItems(folder, session, strict, token),
+                    (_, staged, __, token) =>
+                    {
+                        imports++;
+                        var category = Assert.Single(staged.Read(null, token).Items);
+                        var item = Assert.Single(staged.Read(category.Id, token).Items);
+                        root = new Folder { InternalId = 2, ParentId = 1, ExternalId = category.Id, Name = category.Name };
+                        station = new MediaBrowser.Controller.Entities.Audio.Audio
+                            { InternalId = 3, ParentId = 2, ExternalId = item.Id, Name = item.Name };
+                        return Task.CompletedTask;
+                    }, null, countStations: (_, __, ___) => null);
+                refresh.Start();
+                await WaitUntilIdle(refresh);
+                Assert.Equal("Completed", refresh.Status().State);
+                var fingerprint = Assert.Single(store.Read().Categories).Fingerprint;
+
+                conflicting = true;
+                version++;
+                refresh.Start("talk");
+                await WaitUntilIdle(refresh);
+
+                Assert.Equal("Error", refresh.Status().State);
+                Assert.Equal(1, imports);
+                Assert.Null(store.Read().DirtyCategory);
+                Assert.Equal(fingerprint, Assert.Single(store.Read().Categories).Fingerprint);
+            }
+            finally { store.Clear(); store.ClearDiscovery(); store.ClearRecovery(); }
         }
 
         [Theory]
@@ -524,6 +974,777 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
         }
 
         [Theory]
+        [InlineData("talk")]
+        [InlineData("sports")]
+        public void LegacyRecoveryMigrationPreservesTheSidecar(string recoveryCategory)
+        {
+            var path = Path.Combine(Path.GetTempPath(), $"tunein-recovery-migrate-{Guid.NewGuid():N}.xml");
+            var store = new TuneInRefreshStore(path);
+            var key = new string('b', 64);
+            try
+            {
+                store.Write(new TuneInRefreshCheckpoint
+                {
+                    ConfigurationKey = key, DirtyCategory = "talk", DirtyImportWasScoped = true,
+                    DirtyDiscoveryPreview = true
+                });
+                store.WriteRecovery(new TuneInRefreshRecovery
+                {
+                    ConfigurationKey = key, RequestedCategory = recoveryCategory, Phase = "import", Retries = 2
+                });
+                var debt = Assert.Single(store.MigrateLegacyRecovery().RecoveryDebts);
+                Assert.Equal("talk", debt.Category);
+                Assert.True(debt.ImportWasScoped);
+                Assert.True(debt.DiscoveryPreview);
+                var checkpoint = store.MigrateLegacyRecovery();
+                var savedRecovery = recoveryCategory == "talk" ? debt.Recovery : checkpoint.UnassociatedLegacyRecovery;
+                Assert.Equal(recoveryCategory, savedRecovery.RequestedCategory);
+                Assert.Equal(2, savedRecovery.Retries);
+                Assert.Equal(debt.Id, Assert.Single(checkpoint.RecoveryDebts).Id);
+                Assert.Equal(recoveryCategory, store.ReadRecovery().RequestedCategory);
+            }
+            finally { store.Clear(); store.ClearRecovery(); }
+        }
+
+        [Fact]
+        public void SettingsCannotDiscardUnassociatedActiveRecovery()
+        {
+            var config = new PluginConfiguration
+            {
+                SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true, EnableSports = true
+            };
+            var directory = new TuneInDirectory(() => config, (_, __) => throw new InvalidOperationException());
+            var channel = new TuneInChannel(directory);
+            var path = Path.Combine(Path.GetTempPath(), $"tunein-recovery-settings-{Guid.NewGuid():N}.xml");
+            var store = new TuneInRefreshStore(path);
+            var key = directory.Snapshot().Key;
+            try
+            {
+                store.Write(new TuneInRefreshCheckpoint
+                {
+                    ConfigurationKey = key, DirtyCategory = "talk", DirtyImportWasScoped = true,
+                    RecoveryDebts = new List<TuneInRefreshDebt>
+                    {
+                        new TuneInRefreshDebt
+                        {
+                            Id = Guid.NewGuid().ToString("N"), Category = "talk", ImportWasScoped = true,
+                            AffectedCategories = new List<string> { "talk" },
+                            Recovery = new TuneInRefreshRecovery { ConfigurationKey = key, RequestedCategory = "talk", Phase = "import" }
+                        }
+                    }
+                });
+                store.WriteRecovery(new TuneInRefreshRecovery
+                {
+                    ConfigurationKey = key, RequestedCategory = "sports", Phase = "import", Retries = 1
+                });
+                using var refresh = new TuneInRefresh(directory, store, () => channel,
+                    (_, __, ___, ____, _____) => throw new InvalidOperationException(),
+                    (_, __, ___, ____) => throw new InvalidOperationException(), null);
+                Assert.Throws<InvalidOperationException>(() => refresh.UpdateConfiguration(() => config.EnableSports = false));
+                Assert.True(config.EnableSports);
+                Assert.Equal("sports", store.ReadRecovery().RequestedCategory);
+                Assert.Equal("talk", Assert.Single(store.Read().RecoveryDebts).Category);
+            }
+            finally { store.Clear(); store.ClearRecovery(); }
+        }
+
+        [Fact]
+        public void LegacyRecoveryPreviewIsReadOnlyAndIncludesDisabledUnknownScope()
+        {
+            var config = new PluginConfiguration { SchemaVersion = 1, ConfigurationCompleted = true, EnableSports = true };
+            var directory = new TuneInDirectory(() => config, (_, __) => throw new InvalidOperationException());
+            var channel = new TuneInChannel(directory);
+            var path = Path.Combine(Path.GetTempPath(), $"tunein-recovery-preview-{Guid.NewGuid():N}.xml");
+            var store = new TuneInRefreshStore(path);
+            var key = directory.Snapshot().Key;
+            try
+            {
+                store.Write(new TuneInRefreshCheckpoint { ConfigurationKey = key, DirtyCategory = "talk" });
+                store.WriteRecovery(new TuneInRefreshRecovery { ConfigurationKey = key, RequestedCategory = "sports", Phase = "import" });
+                var checkpointBefore = File.ReadAllText(path);
+                var recoveryBefore = File.ReadAllText(path + ".recovery");
+                using var refresh = new TuneInRefresh(directory, store, () => channel,
+                    (_, __, ___, ____, _____) => throw new InvalidOperationException(),
+                    (_, __, ___, ____) => throw new InvalidOperationException(), null);
+                var status = refresh.Status();
+                var debt = Assert.Single(status.RecoveryDebts);
+                Assert.Equal("talk", debt.Category);
+                Assert.False(debt.CategoryEnabled);
+                Assert.False(debt.ImportWasScoped);
+                Assert.Empty(debt.AffectedCategories);
+                Assert.True(status.HasUnassociatedRecovery);
+                Assert.Equal(checkpointBefore, File.ReadAllText(path));
+                Assert.Equal(recoveryBefore, File.ReadAllText(path + ".recovery"));
+            }
+            finally { store.Clear(); store.ClearRecovery(); }
+        }
+
+        [Fact]
+        public async Task ChangingOneCategoryRetainsOtherIdentitiesAcrossRestartAndImportsOnlyThatCategory()
+        {
+            using var fixture = new ExperimentalImportFixture(includeMusic: true);
+            using (var refresh = fixture.Create(allowScoped: true))
+            {
+                refresh.Start();
+                await WaitUntilIdle(refresh);
+                Assert.Equal("Completed", refresh.Status().State);
+                var saved = fixture.Store.Read();
+                var talkRoot = saved.Categories.Single(category => category.Category == "talk").RootId;
+                var sportsRoot = saved.Categories.Single(category => category.Category == "sports").RootId;
+                var musicRoot = saved.Categories.Single(category => category.Category == "music").RootId;
+                refresh.UpdateConfiguration(() =>
+                {
+                    fixture.Config.Music.RemoveAll(selection => selection.Id == "g1");
+                    fixture.Config.Music.Add(new CatalogSelection { Id = "g2", Enabled = true });
+                });
+                var updated = fixture.Store.Read();
+                Assert.False(updated.ConfigurationChangePending);
+                Assert.False(updated.NeedsImport);
+                Assert.Equal(new[] { "music" }, updated.NeedsImportCategories);
+                Assert.Equal(talkRoot, updated.Categories.Single(category => category.Category == "talk").RootId);
+                Assert.Equal(sportsRoot, updated.Categories.Single(category => category.Category == "sports").RootId);
+                Assert.NotEqual(musicRoot, updated.Categories.Single(category => category.Category == "music").RootId);
+            }
+            fixture.Manager.Restrictions.Clear();
+            using var restarted = fixture.Create(allowScoped: true);
+            var snapshot = fixture.Directory.Snapshot();
+            var state = fixture.Store.Read();
+            Assert.Equal(state.Categories.Single(category => category.Category == "talk").RootId,
+                fixture.Channel.GetCategoryRoot(snapshot, "talk").Id);
+            var coldDirectory = new TuneInDirectory(() => fixture.Config, (_, __) => throw new InvalidOperationException());
+            coldDirectory.RestoreItemKeys(fixture.Store.Read());
+            var coldChannel = new TuneInChannel(coldDirectory);
+            Assert.Equal(state.Categories.Single(category => category.Category == "talk").RootId,
+                coldChannel.GetCategoryRoot(coldDirectory.Snapshot(), "talk").Id);
+            var changedRoot = state.Categories.Single(category => category.Category == "music").RootId;
+            restarted.Start("music");
+            await WaitUntilIdle(restarted);
+            Assert.Equal("Completed", restarted.Status().State);
+            Assert.Equal(new[] { changedRoot }, fixture.Manager.Restrictions);
+            Assert.Empty(fixture.Store.Read().NeedsImportCategories);
+        }
+
+        [Fact]
+        public void ConfigurationMismatchShowsRecoveryAndRejectsRefreshWithoutChangingEvidence()
+        {
+            var config = new PluginConfiguration
+            {
+                SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true, EnableSports = true
+            };
+            var directory = new TuneInDirectory(() => config, (_, __) => throw new InvalidOperationException());
+            var channel = new TuneInChannel(directory);
+            var path = Path.Combine(Path.GetTempPath(), $"tunein-recovery-config-{Guid.NewGuid():N}.xml");
+            var store = new TuneInRefreshStore(path);
+            var oldKey = directory.Snapshot().Key;
+            try
+            {
+                store.Write(new TuneInRefreshCheckpoint
+                {
+                    ConfigurationKey = oldKey, DirtyCategory = "talk", DirtyImportWasScoped = true,
+                    RecoveryDebts = new List<TuneInRefreshDebt>
+                    {
+                        new TuneInRefreshDebt
+                        {
+                            Id = Guid.NewGuid().ToString("N"), Category = "talk", ImportWasScoped = true,
+                            AffectedCategories = new List<string> { "talk" }
+                        }
+                    }
+                });
+                store.WriteRecovery(new TuneInRefreshRecovery { ConfigurationKey = oldKey, RequestedCategory = "talk", Phase = "import" });
+                var checkpointBefore = File.ReadAllText(path);
+                var recoveryBefore = File.ReadAllText(path + ".recovery");
+                config.EnableTalk = false;
+                using var refresh = new TuneInRefresh(directory, store, () => channel,
+                    (_, __, ___, ____, _____) => throw new InvalidOperationException(),
+                    (_, __, ___, ____) => throw new InvalidOperationException(), null);
+                var status = refresh.Status();
+                Assert.True(status.RecoveryConfigurationMismatch);
+                Assert.False(Assert.Single(status.RecoveryDebts).CategoryEnabled);
+                Assert.Throws<InvalidOperationException>(() => refresh.Start("sports"));
+                Assert.Equal(checkpointBefore, File.ReadAllText(path));
+                Assert.Equal(recoveryBefore, File.ReadAllText(path + ".recovery"));
+            }
+            finally { store.Clear(); store.ClearRecovery(); }
+        }
+
+        [Fact]
+        public void FailedConfigurationCheckpointWriteBlocksRefreshUntilOriginalSettingsAreRestored()
+        {
+            var config = new PluginConfiguration
+            {
+                SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true, EnableSports = true
+            };
+            var directory = new TuneInDirectory(() => config, (_, __) => throw new InvalidOperationException());
+            var channel = new TuneInChannel(directory);
+            var path = Path.Combine(Path.GetTempPath(), $"tunein-config-transaction-{Guid.NewGuid():N}.xml");
+            var store = new TuneInRefreshStore(path);
+            var oldKey = directory.Snapshot().Key;
+            FileStream locked = null;
+            TuneInRefresh Create() => new TuneInRefresh(directory, store, () => channel,
+                (_, __, ___, ____, _____) => throw new InvalidOperationException(),
+                (_, __, ___, ____) => throw new InvalidOperationException(), null);
+            try
+            {
+                store.Write(new TuneInRefreshCheckpoint { ConfigurationKey = oldKey });
+                using (var refresh = Create())
+                {
+                    Assert.ThrowsAny<IOException>(() => refresh.UpdateConfiguration(() =>
+                    {
+                        config.EnableTalk = false;
+                        Assert.Throws<InvalidOperationException>(() =>
+                            channel.GetCategoryRoot(directory.Snapshot(), "sports"));
+                        locked = new FileStream(path + ".tmp", FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+                    }));
+                    locked.Dispose();
+                    locked = null;
+                    if (File.Exists(path + ".tmp")) File.Delete(path + ".tmp");
+                    Assert.True(refresh.Status().RecoveryConfigurationMismatch);
+                    Assert.True(refresh.Status().ConfigurationChangeInterrupted);
+                    Assert.True(store.Read().ConfigurationChangePending);
+                    Assert.Equal(oldKey, store.Read().ConfigurationKey);
+                    Assert.Throws<InvalidOperationException>(() => refresh.Start("sports"));
+                }
+
+                using (var restarted = Create())
+                {
+                    Assert.True(restarted.Status().RecoveryConfigurationMismatch);
+                    Assert.True(restarted.Status().ConfigurationChangeInterrupted);
+                    Assert.Throws<InvalidOperationException>(() => restarted.Start("sports"));
+                    Assert.Throws<InvalidOperationException>(() => channel.GetCategoryRoot(directory.Snapshot(), "sports"));
+                    var coldDirectory = new TuneInDirectory(() => config, (_, __) => throw new InvalidOperationException());
+                    coldDirectory.RestoreItemKeys(store.Read());
+                    var coldChannel = new TuneInChannel(coldDirectory);
+                    Assert.Throws<InvalidOperationException>(() =>
+                        coldChannel.GetCategoryRoot(coldDirectory.Snapshot(), "sports"));
+                    restarted.UpdateConfiguration(() => config.EnableTalk = true);
+                    Assert.False(restarted.Status().RecoveryConfigurationMismatch);
+                    Assert.False(restarted.Status().ConfigurationChangeInterrupted);
+                    Assert.False(store.Read().ConfigurationChangePending);
+                    Assert.Equal(oldKey, store.Read().ConfigurationKey);
+                    Assert.NotNull(channel.GetCategoryRoot(directory.Snapshot(), "sports"));
+                }
+            }
+            finally
+            {
+                locked?.Dispose();
+                if (File.Exists(path + ".tmp")) File.Delete(path + ".tmp");
+                store.Clear();
+                store.ClearRecovery();
+            }
+        }
+
+        [Fact]
+        public void ConfigurationUpdateDoesNotRunWhenPreparingCheckpointFails()
+        {
+            var config = new PluginConfiguration
+            {
+                SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true
+            };
+            var directory = new TuneInDirectory(() => config, (_, __) => throw new InvalidOperationException());
+            var channel = new TuneInChannel(directory);
+            var path = Path.Combine(Path.GetTempPath(), $"tunein-config-prepare-{Guid.NewGuid():N}.xml");
+            var store = new TuneInRefreshStore(path);
+            try
+            {
+                store.Write(new TuneInRefreshCheckpoint { ConfigurationKey = directory.Snapshot().Key });
+                using var refresh = new TuneInRefresh(directory, store, () => channel,
+                    (_, __, ___, ____, _____) => throw new InvalidOperationException(),
+                    (_, __, ___, ____) => throw new InvalidOperationException(), null);
+                using (var locked = new FileStream(path + ".tmp", FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+                    Assert.ThrowsAny<IOException>(() => refresh.UpdateConfiguration(() => config.EnableTalk = false));
+                if (File.Exists(path + ".tmp")) File.Delete(path + ".tmp");
+                Assert.True(config.EnableTalk);
+                Assert.False(store.Read().ConfigurationChangePending);
+            }
+            finally
+            {
+                if (File.Exists(path + ".tmp")) File.Delete(path + ".tmp");
+                store.Clear();
+                store.ClearRecovery();
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task StartingAnotherRefreshPreservesUnassociatedRecovery(bool hasCheckpoint)
+        {
+            var config = new PluginConfiguration
+            {
+                SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true, EnableSports = true
+            };
+            var directory = new TuneInDirectory(() => config, (_, __) =>
+                Task.FromResult(XDocument.Parse("<opml><body/></opml>")));
+            var channel = new TuneInChannel(directory);
+            var path = Path.Combine(Path.GetTempPath(), $"tunein-recovery-other-{Guid.NewGuid():N}.xml");
+            var store = new TuneInRefreshStore(path);
+            var key = directory.Snapshot().Key;
+            try
+            {
+                if (hasCheckpoint) store.Write(new TuneInRefreshCheckpoint { ConfigurationKey = key });
+                store.WriteRecovery(new TuneInRefreshRecovery
+                {
+                    ConfigurationKey = key, RequestedCategory = "sports", Phase = "discovery", Retries = 1
+                });
+                using var refresh = new TuneInRefresh(directory, store, () => channel,
+                    (c, folder, session, strict, token) => c.GetRefreshChannelItems(folder, session, strict, token),
+                    (_, staged, __, token) => { ReadStagedTree(staged, token); return Task.CompletedTask; }, null);
+                refresh.Start("talk");
+                await WaitUntilIdle(refresh);
+                var saved = store.Read().UnassociatedLegacyRecovery;
+                Assert.Equal("sports", saved.RequestedCategory);
+                Assert.Equal(1, saved.Retries);
+            }
+            finally { store.Clear(); store.ClearRecovery(); store.ClearDiscovery(); }
+        }
+
+        [Fact]
+        public async Task FailedDiscoveryRetainsRecoveryWithoutACheckpoint()
+        {
+            var config = new PluginConfiguration { SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true };
+            var directory = new TuneInDirectory(() => config, (_, __) =>
+                Task.FromResult(XDocument.Parse("<opml><body><outline type='link' URL='https://invalid.example/Browse.ashx?id=c1'/></body></opml>")));
+            var channel = new TuneInChannel(directory);
+            var path = Path.Combine(Path.GetTempPath(), $"tunein-recovery-discovery-{Guid.NewGuid():N}.xml");
+            var store = new TuneInRefreshStore(path);
+            try
+            {
+                using (var refresh = new TuneInRefresh(directory, store, () => channel,
+                    (c, folder, session, strict, token) => c.GetRefreshChannelItems(folder, session, strict, token),
+                    (_, __, ___, ____) => throw new InvalidOperationException(), null))
+                {
+                    refresh.Start("talk");
+                    await WaitUntilIdle(refresh);
+                    Assert.Equal("Error", refresh.Status().State);
+                    Assert.Equal("talk", store.ReadRecovery().RequestedCategory);
+                    refresh.UpdateConfiguration(() => { });
+                    Assert.Equal("talk", store.ReadRecovery().RequestedCategory);
+                    refresh.UpdateConfiguration(() => config.EnableSports = true);
+                    Assert.Null(store.ReadRecovery());
+                    Assert.False(refresh.Status().HasUnassociatedRecovery);
+                }
+                Assert.Contains("<RequestedCategory>talk</RequestedCategory>", File.ReadAllText(Assert.Single(Retired(path))));
+            }
+            finally
+            {
+                foreach (var file in Retired(path)) File.Delete(file);
+                store.Clear(); store.ClearRecovery(); store.ClearDiscovery();
+            }
+        }
+
+        private static string[] Retired(string path) =>
+            Directory.GetFiles(Path.GetDirectoryName(path), Path.GetFileName(path) + ".recovery.retired-*");
+
+        [Theory]
+        [InlineData(false, "discovery", true)]
+        [InlineData(true, "discovery", true)]
+        [InlineData(true, "import", false)]
+        [InlineData(false, "import", false)]
+        public async Task CancelledDiscoveryAllowsAScopeChangeAndRestartWithoutLosingEvidence(
+            bool setAside, string phase, bool allowed)
+        {
+            var config = new PluginConfiguration
+            {
+                SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true
+            };
+            var block = false;
+            var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var directory = new TuneInDirectory(() => config, async (_, token) =>
+            {
+                if (block)
+                {
+                    entered.TrySetResult(true);
+                    await Task.Delay(Timeout.Infinite, token);
+                }
+                return XDocument.Parse("<opml><body><outline type='audio' guide_id='s1' text='Radio'/></body></opml>");
+            });
+            var channel = new TuneInChannel(directory);
+            var path = Path.Combine(Path.GetTempPath(), $"tunein-cancel-scope-{Guid.NewGuid():N}.xml");
+            var store = new TuneInRefreshStore(path);
+            TuneInRefresh Make() => new TuneInRefresh(directory, store, () => channel,
+                (c, folder, session, strict, token) => c.GetRefreshChannelItems(folder, session, strict, token),
+                (_, staged, __, token) => { ReadStagedTree(staged, token); return Task.CompletedTask; }, null);
+            try
+            {
+                using (var refresh = Make())
+                {
+                    refresh.Start();
+                    await WaitUntilIdle(refresh);
+                    block = true;
+                    refresh.Start();
+                    await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    refresh.Cancel();
+                    await WaitUntilIdle(refresh);
+                    if (setAside)
+                    {
+                        var checkpoint = store.Read();
+                        checkpoint.UnassociatedLegacyRecovery = store.ReadRecovery();
+                        checkpoint.UnassociatedLegacyRecovery.Phase = phase;
+                        store.Write(checkpoint);
+                        store.ClearRecovery();
+                    }
+                    if (!allowed && !setAside)
+                    {
+                        var record = store.ReadRecovery();
+                        record.Phase = phase;
+                        store.WriteRecovery(record);
+                        Assert.Throws<InvalidOperationException>(() =>
+                            refresh.UpdateConfiguration(() => config.EnableSports = true));
+                        Assert.False(config.EnableSports);
+                        Assert.Equal(phase, store.ReadRecovery().Phase);
+                        Assert.Empty(Retired(path));
+                        return;
+                    }
+                    if (!allowed)
+                    {
+                        refresh.UpdateConfiguration(() => config.EnableSports = true);
+                        Assert.True(refresh.Status().RecoveryConfigurationMismatch
+                            || store.Read().UnassociatedLegacyRecovery != null);
+                        Assert.Empty(Retired(path));
+                        return;
+                    }
+                    refresh.UpdateConfiguration(() => config.EnableSports = true);
+                    Assert.Null(store.ReadRecovery());
+                    Assert.Null(store.Read().UnassociatedLegacyRecovery);
+                    Assert.Single(Retired(path));
+                }
+                block = false;
+                using (var restarted = Make())
+                {
+                    restarted.Start("sports");
+                    await WaitUntilIdle(restarted);
+                    Assert.Equal("Completed", restarted.Status().State);
+                    Assert.False(restarted.Status().HasUnassociatedRecovery);
+                    Assert.Equal(2, store.Read().Categories.Count);
+                }
+            }
+            finally
+            {
+                foreach (var file in Retired(path)) File.Delete(file);
+                store.Clear(); store.ClearRecovery(); store.ClearDiscovery();
+            }
+        }
+
+        [Fact]
+        public void RecoveryDebtCheckpointRejectsInconsistentOrDuplicateRecords()
+        {
+            var path = Path.Combine(Path.GetTempPath(), $"tunein-recovery-debts-{Guid.NewGuid():N}.xml");
+            var store = new TuneInRefreshStore(path);
+            var key = new string('a', 64);
+            var checkpoint = new TuneInRefreshCheckpoint
+            {
+                ConfigurationKey = key, DirtyCategory = "talk", DirtyImportWasScoped = true,
+                RecoveryDebts = new List<TuneInRefreshDebt>
+                {
+                    new TuneInRefreshDebt
+                    {
+                        Id = Guid.NewGuid().ToString("N"), Category = "talk", ImportWasScoped = true,
+                        Recovery = new TuneInRefreshRecovery { ConfigurationKey = key, RequestedCategory = "talk", Retries = 2 }
+                    },
+                    new TuneInRefreshDebt
+                    {
+                        Id = Guid.NewGuid().ToString("N"), Category = "sports", ImportWasScoped = true,
+                        AffectedCategories = new List<string> { "sports" },
+                        Recovery = new TuneInRefreshRecovery { ConfigurationKey = key, RequestedCategory = "sports", Phase = "import" }
+                    }
+                }
+            };
+            try
+            {
+                store.Write(checkpoint);
+                var restored = store.Read();
+                Assert.Equal(new[] { "talk", "sports" }, restored.RecoveryDebts.Select(debt => debt.Category));
+                Assert.Equal(2, restored.RecoveryDebts[0].Recovery.Retries);
+                Assert.Equal(new[] { "sports" }, restored.RecoveryDebts[1].AffectedCategories);
+                restored.RecoveryDebts[1].Id = restored.RecoveryDebts[0].Id;
+                Assert.Throws<InvalidDataException>(() => store.Write(restored));
+                Assert.Equal(2, store.Read().RecoveryDebts.Count);
+                restored.RecoveryDebts[1].Id = Guid.NewGuid().ToString("N");
+                restored.DirtyCategory = "sports";
+                Assert.Throws<InvalidDataException>(() => store.Write(restored));
+                restored.DirtyCategory = "talk";
+                restored.RecoveryDebts[1].AffectedCategories = new List<string> { "talk" };
+                Assert.Throws<InvalidDataException>(() => store.Write(restored));
+                restored.RecoveryDebts[1].AffectedCategories = new List<string> { "sports", "talk" };
+                Assert.Throws<InvalidDataException>(() => store.Write(restored));
+                restored.RecoveryDebts[1].AffectedCategories = new List<string> { "sports" };
+                restored.RecoveryDebts[1].Recovery.ConfigurationKey = new string('b', 64);
+                Assert.Throws<InvalidDataException>(() => store.Write(restored));
+                Assert.Equal(key, store.Read().RecoveryDebts[1].Recovery.ConfigurationKey);
+            }
+            finally { store.Clear(); }
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task MatchingRecoveryRevisionsResumeNewestStateWithoutDiscardingEvidence(bool sidecarIsNewer)
+        {
+            using var fixture = new ExperimentalImportFixture();
+            var key = new ConfigurationSnapshot(fixture.Config).Key;
+            var id = Guid.NewGuid().ToString("N");
+            TuneInRefreshRecovery Recovery(long revision, int passes) => new TuneInRefreshRecovery
+            {
+                ConfigurationKey = key, RequestedCategory = "talk", DebtId = id, Revision = revision,
+                Phase = "import", DiscoveryImports = new List<TuneInDiscoveryImportPacing>
+                {
+                    new TuneInDiscoveryImportPacing { Category = "talk", Passes = passes, Entries = passes }
+                }
+            };
+            fixture.Store.Write(new TuneInRefreshCheckpoint
+            {
+                ConfigurationKey = key, DirtyCategory = "talk", DirtyImportWasScoped = true,
+                RecoveryDebts = new List<TuneInRefreshDebt>
+                {
+                    new TuneInRefreshDebt { Id = id, Category = "talk", ImportWasScoped = true,
+                        AffectedCategories = new List<string> { "talk" },
+                        Recovery = sidecarIsNewer ? Recovery(1, 1) : Recovery(2, 2) }
+                }
+            });
+            fixture.Store.WriteRecovery(sidecarIsNewer ? Recovery(2, 2) : Recovery(1, 1));
+            using var refresh = fixture.Create(allowScoped: true);
+            refresh.Start("talk");
+            await WaitUntilIdle(refresh);
+            Assert.Equal("BaselineRequired", refresh.Status().State);
+            var saved = Assert.Single(fixture.Store.Read().RecoveryDebts);
+            Assert.Equal(id, saved.Recovery.DebtId);
+            Assert.True(saved.Recovery.Revision > 2);
+            Assert.Equal(2, Assert.Single(saved.Recovery.DiscoveryImports).Passes);
+            Assert.Equal(1, saved.Recovery.Retries);
+            Assert.Null(fixture.Store.ReadRecovery());
+        }
+
+        [Fact]
+        public async Task CheckpointedImportTransitionResumesWhenSidecarStillContainsItsExactPredecessor()
+        {
+            using var fixture = new ExperimentalImportFixture();
+            var key = new ConfigurationSnapshot(fixture.Config).Key;
+            var id = Guid.NewGuid().ToString("N");
+            var before = new TuneInRefreshRecovery
+            {
+                ConfigurationKey = key, RequestedCategory = "talk", Phase = "discovery", Revision = 3
+            };
+            fixture.Store.Write(new TuneInRefreshCheckpoint
+            {
+                ConfigurationKey = key, DirtyCategory = "talk", DirtyImportWasScoped = true,
+                RecoveryDebts = new List<TuneInRefreshDebt>
+                {
+                    new TuneInRefreshDebt
+                    {
+                        Id = id, Category = "talk", ImportWasScoped = true,
+                        AffectedCategories = new List<string> { "talk" },
+                        PreviousRecovery = before,
+                        Recovery = new TuneInRefreshRecovery
+                        {
+                            ConfigurationKey = key, RequestedCategory = "talk", DebtId = id,
+                            Phase = "import"
+                        }
+                    }
+                }
+            });
+            fixture.Store.WriteRecovery(before);
+            using var refresh = fixture.Create(allowScoped: true);
+            refresh.Start("talk");
+            await WaitUntilIdle(refresh);
+            var checkpoint = fixture.Store.Read();
+            Assert.Null(checkpoint.UnassociatedLegacyRecovery);
+            var debt = Assert.Single(checkpoint.RecoveryDebts);
+            Assert.Equal(id, debt.Recovery.DebtId);
+            Assert.Equal(1, debt.Recovery.Retries);
+            Assert.Null(debt.PreviousRecovery);
+            Assert.False(refresh.Status().HasUnassociatedRecovery);
+        }
+
+        [Fact]
+        public async Task PlainDiscoveryDoesNotCreateImportDebtWhenPredecessorCannotBeSaved()
+        {
+            using var fixture = new ExperimentalImportFixture();
+            using var refresh = fixture.Create(allowScoped: true);
+            refresh.Start();
+            await WaitUntilIdle(refresh);
+            Assert.Equal("Completed", refresh.Status().State);
+            FileStream locked = null;
+            try
+            {
+                fixture.BeforeTalk = _ =>
+                {
+                    if (locked == null)
+                        locked = new FileStream(fixture.RecoveryPath + ".tmp", FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+                    return Task.CompletedTask;
+                };
+                fixture.Version++;
+                refresh.Start("talk");
+                await WaitUntilIdle(refresh);
+                Assert.NotEqual("Completed", refresh.Status().State);
+                Assert.Empty(fixture.Store.Read().RecoveryDebts);
+                Assert.Null(fixture.Store.Read().UnassociatedLegacyRecovery);
+            }
+            finally
+            {
+                locked?.Dispose();
+                if (File.Exists(fixture.RecoveryPath + ".tmp")) File.Delete(fixture.RecoveryPath + ".tmp");
+            }
+        }
+
+        [Fact]
+        public void ConflictingSameRevisionRecoveryIsNotReconciled()
+        {
+            using var fixture = new ExperimentalImportFixture();
+            var key = new ConfigurationSnapshot(fixture.Config).Key;
+            var id = Guid.NewGuid().ToString("N");
+            fixture.Store.Write(new TuneInRefreshCheckpoint
+            {
+                ConfigurationKey = key, DirtyCategory = "talk", DirtyImportWasScoped = true,
+                RecoveryDebts = new List<TuneInRefreshDebt>
+                {
+                    new TuneInRefreshDebt { Id = id, Category = "talk", ImportWasScoped = true,
+                        AffectedCategories = new List<string> { "talk" }, Recovery = new TuneInRefreshRecovery
+                        {
+                            ConfigurationKey = key, RequestedCategory = "talk", DebtId = id, Revision = 1, Phase = "import"
+                        } }
+                }
+            });
+            fixture.Store.WriteRecovery(new TuneInRefreshRecovery
+            {
+                ConfigurationKey = key, RequestedCategory = "talk", DebtId = id, Revision = 1, Phase = "discovery"
+            });
+            using var refresh = fixture.Create(allowScoped: true);
+            Assert.Throws<InvalidOperationException>(() => refresh.Start("talk"));
+            Assert.Equal("import", Assert.Single(fixture.Store.Read().RecoveryDebts).Recovery.Phase);
+            Assert.Equal("discovery", fixture.Store.ReadRecovery().Phase);
+        }
+
+        [Fact]
+        public void NewerRecoveryWithRegressedPacingIsNotReconciled()
+        {
+            using var fixture = new ExperimentalImportFixture();
+            var key = new ConfigurationSnapshot(fixture.Config).Key;
+            var id = Guid.NewGuid().ToString("N");
+            TuneInRefreshRecovery Recovery(long revision, int passes) => new TuneInRefreshRecovery
+            {
+                ConfigurationKey = key, RequestedCategory = "talk", DebtId = id, Revision = revision,
+                Phase = "import", DiscoveryImports = new List<TuneInDiscoveryImportPacing>
+                {
+                    new TuneInDiscoveryImportPacing { Category = "talk", Passes = passes, Entries = passes }
+                }
+            };
+            fixture.Store.Write(new TuneInRefreshCheckpoint
+            {
+                ConfigurationKey = key, DirtyCategory = "talk", DirtyImportWasScoped = true,
+                RecoveryDebts = new List<TuneInRefreshDebt>
+                {
+                    new TuneInRefreshDebt { Id = id, Category = "talk", ImportWasScoped = true,
+                        AffectedCategories = new List<string> { "talk" }, Recovery = Recovery(1, 2) }
+                }
+            });
+            fixture.Store.WriteRecovery(Recovery(2, 1));
+            using var refresh = fixture.Create(allowScoped: true);
+            Assert.Throws<InvalidOperationException>(() => refresh.Start("talk"));
+            Assert.Equal(2, Assert.Single(Assert.Single(fixture.Store.Read().RecoveryDebts).Recovery.DiscoveryImports).Passes);
+            Assert.Equal(1, Assert.Single(fixture.Store.ReadRecovery().DiscoveryImports).Passes);
+        }
+
+        [Fact]
+        public async Task SidecarIdAloneDoesNotAssociateWithAnUnidentifiedDebt()
+        {
+            using var fixture = new ExperimentalImportFixture();
+            var key = new ConfigurationSnapshot(fixture.Config).Key;
+            var id = Guid.NewGuid().ToString("N");
+            fixture.Store.Write(new TuneInRefreshCheckpoint
+            {
+                ConfigurationKey = key, DirtyCategory = "talk", DirtyImportWasScoped = true,
+                RecoveryDebts = new List<TuneInRefreshDebt>
+                {
+                    new TuneInRefreshDebt { Id = id, Category = "talk", ImportWasScoped = true,
+                        AffectedCategories = new List<string> { "talk" } }
+                }
+            });
+            fixture.Store.WriteRecovery(new TuneInRefreshRecovery
+            {
+                ConfigurationKey = key, RequestedCategory = "talk", DebtId = id, Revision = 1, Phase = "import"
+            });
+            using var refresh = fixture.Create(allowScoped: true);
+            refresh.Start("talk");
+            await WaitUntilIdle(refresh);
+            var checkpoint = fixture.Store.Read();
+            Assert.Null(Assert.Single(checkpoint.RecoveryDebts).Recovery);
+            Assert.Equal(id, checkpoint.UnassociatedLegacyRecovery.DebtId);
+            Assert.Equal(id, fixture.Store.ReadRecovery().DebtId);
+            Assert.True(refresh.Status().HasUnassociatedRecovery);
+        }
+
+        [Fact]
+        public async Task ImportDoesNotOverwriteUnassociatedSidecarForSameCategory()
+        {
+            using var fixture = new ExperimentalImportFixture();
+            using var refresh = fixture.Create(allowScoped: true);
+            refresh.Start();
+            await WaitUntilIdle(refresh);
+            var checkpoint = fixture.Store.Read();
+            var id = Guid.NewGuid().ToString("N");
+            checkpoint.DirtyCategory = "talk";
+            checkpoint.DirtyImportWasScoped = true;
+            checkpoint.RecoveryDebts.Add(new TuneInRefreshDebt
+            {
+                Id = id, Category = "talk", ImportWasScoped = true, AffectedCategories = new List<string> { "talk" }
+            });
+            fixture.Store.Write(checkpoint);
+            fixture.Store.WriteRecovery(new TuneInRefreshRecovery
+            {
+                ConfigurationKey = checkpoint.ConfigurationKey, RequestedCategory = "talk",
+                DebtId = id, Revision = 1, Phase = "import"
+            });
+            fixture.Version++;
+            refresh.Start("talk");
+            await WaitUntilIdle(refresh);
+            Assert.Equal("Completed", refresh.Status().State);
+            var archived = fixture.Store.Read().UnassociatedLegacyRecovery;
+            Assert.NotNull(archived);
+            Assert.Equal(id, archived.DebtId);
+            Assert.Equal(1, archived.Revision);
+            Assert.Equal(0, archived.Retries);
+        }
+
+        [Theory]
+        [InlineData("discovery", null)]
+        [InlineData("discovery", "sports")]
+        [InlineData("import", null)]
+        public async Task OnlyRecoveryThatReachedImportBlocksADifferentRequest(string phase, string setAside)
+        {
+            using var fixture = new ExperimentalImportFixture();
+            using var refresh = fixture.Create(allowScoped: true);
+            refresh.Start();
+            await WaitUntilIdle(refresh);
+            var checkpoint = fixture.Store.Read();
+            checkpoint.UnassociatedLegacyRecovery = new TuneInRefreshRecovery
+            {
+                ConfigurationKey = checkpoint.ConfigurationKey, RequestedCategory = setAside, Revision = 1, Phase = phase
+            };
+            fixture.Store.Write(checkpoint);
+            fixture.Store.WriteRecovery(new TuneInRefreshRecovery
+            {
+                ConfigurationKey = checkpoint.ConfigurationKey, RequestedCategory = "talk", Revision = 1, Phase = phase
+            });
+            fixture.Version++;
+
+            if (phase == "import")
+            {
+                var error = Assert.Throws<InvalidOperationException>(() => refresh.Start());
+                Assert.Contains("Multiple unassociated", error.Message);
+                Assert.Equal("talk", fixture.Store.ReadRecovery().RequestedCategory);
+                return;
+            }
+            refresh.Start();
+            await WaitUntilIdle(refresh);
+            Assert.Equal("Completed", refresh.Status().State);
+            // A matching request takes its record back; an unrelated one stays set aside.
+            Assert.Equal(setAside, fixture.Store.Read().UnassociatedLegacyRecovery?.RequestedCategory);
+            // Nothing was imported, so the retained record is not reported as outstanding recovery.
+            Assert.False(refresh.Status().HasUnassociatedRecovery);
+            Assert.DoesNotContain("outstanding recovery remains", refresh.Status().Phase);
+        }
+
+        [Theory]
         [InlineData(false, true, true, null)]
         [InlineData(true, true, true, "matched")]
         [InlineData(true, true, false, "unconfirmed")]
@@ -542,6 +1763,8 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             BaseItem root = null;
             BaseItem station = null;
             var inventoryReads = 0;
+            var postImportRecursiveReads = 0;
+            var importCompleted = false;
             library.Setup(api => api.GetItemList(It.IsAny<InternalItemsQuery>(), It.IsAny<CancellationToken>()))
                 .Returns((InternalItemsQuery query, CancellationToken _) =>
                 {
@@ -549,6 +1772,8 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                     if (query.IncludeItemTypes?.Contains(nameof(Channel)) == true)
                         return new BaseItem[] { new Channel { InternalId = 1, Name = "TuneIn" } };
                     if (!query.Recursive) return root == null ? Array.Empty<BaseItem>() : new[] { root };
+                    if (importCompleted && matches && ++postImportRecursiveReads < 3)
+                        return Array.Empty<BaseItem>();
                     return station == null ? Array.Empty<BaseItem>() : new[] { station };
                 });
             var channel = new TuneInChannel(directory, library: available ? library.Object : null);
@@ -559,25 +1784,89 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             {
                 using var refresh = new TuneInRefresh(directory, store, () => channel,
                     (c, folder, session, strict, token) => c.GetRefreshChannelItems(folder, session, strict, token),
-                    async (_, staged, __, token) =>
+                    (_, staged, __, token) =>
                     {
                         imports++;
-                        if (enabled && matches) await Task.Delay(150, token);
                         var category = Assert.Single(staged.Read(null, token).Items);
                         var item = Assert.Single(staged.Read(category.Id, token).Items);
                         root = new Folder { InternalId = 2, ParentId = 1, ExternalId = category.Id };
                         if (matches) station = new MediaBrowser.Controller.Entities.Audio.Audio
                             { InternalId = 3, ParentId = 2, ExternalId = item.Id };
                         inventoryReads = 0;
+                        importCompleted = true;
+                        return Task.CompletedTask;
                     }, null, countStations: (_, __, ___) => null,
-                    inventoryWait: TimeSpan.FromMilliseconds(100), inventoryPoll: TimeSpan.FromMilliseconds(10));
+                    inventoryWait: TimeSpan.FromMilliseconds(matches ? 1000 : 100), inventoryPoll: TimeSpan.FromMilliseconds(10));
                 refresh.Start();
                 await WaitUntilIdle(refresh);
                 Assert.Equal("Completed", refresh.Status().State);
                 Assert.Equal(result, Assert.Single(refresh.Status().Categories).StoredLibraryVerification);
                 Assert.Equal(1, imports);
                 Assert.Null(store.Read().DirtyCategory);
+                if (enabled && available && matches) Assert.True(postImportRecursiveReads >= 3);
                 if (!enabled) Assert.Equal(0, inventoryReads);
+            }
+            finally { store.Clear(); store.ClearDiscovery(); store.ClearRecovery(); }
+        }
+
+        [Fact]
+        public async Task MatchingStoredLibraryCannotReplaceIncompleteImportTraversal()
+        {
+            var config = new PluginConfiguration
+            {
+                SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true,
+                VerifyStoredLibraryAfterImport = true
+            };
+            var directory = new TuneInDirectory(() => config, (_, __) =>
+                Task.FromResult(XDocument.Parse("<opml><body><outline type='audio' guide_id='s1' text='Radio'/></body></opml>")));
+            var library = new Mock<ILibraryManager>();
+            ConfigureLibraryIdentity(library);
+            BaseItem root = null;
+            BaseItem station = null;
+            library.Setup(api => api.GetItemList(It.IsAny<InternalItemsQuery>(), It.IsAny<CancellationToken>()))
+                .Returns((InternalItemsQuery query, CancellationToken _) =>
+                {
+                    if (query.IncludeItemTypes?.Contains(nameof(Channel)) == true)
+                        return new BaseItem[] { new Channel { InternalId = 1, Name = "TuneIn" } };
+                    if (!query.Recursive) return root == null ? Array.Empty<BaseItem>() : new[] { root };
+                    return station == null ? Array.Empty<BaseItem>() : new[] { station };
+                });
+            var channel = new TuneInChannel(directory, library: library.Object);
+            var store = new TuneInRefreshStore(Path.Combine(Path.GetTempPath(), $"tunein-observe-incomplete-{Guid.NewGuid():N}.xml"));
+            var imports = 0;
+            try
+            {
+                using var refresh = new TuneInRefresh(directory, store, () => channel,
+                    (c, folder, session, strict, token) => c.GetRefreshChannelItems(folder, session, strict, token),
+                    (_, staged, __, token) =>
+                    {
+                        imports++;
+                        var category = Assert.Single(staged.Read(null, token).Items);
+                        if (imports == 1)
+                        {
+                            var item = Assert.Single(staged.Read(category.Id, token).Items);
+                            root = new Folder { InternalId = 2, ParentId = 1, ExternalId = category.Id };
+                            station = new MediaBrowser.Controller.Entities.Audio.Audio
+                                { InternalId = 3, ParentId = 2, ExternalId = item.Id };
+                        }
+                        return Task.CompletedTask;
+                    }, null, countStations: (_, __, ___) => null,
+                    inventoryWait: TimeSpan.FromMilliseconds(100), inventoryPoll: TimeSpan.FromMilliseconds(10));
+                refresh.Start();
+                await WaitUntilIdle(refresh);
+                Assert.Equal("Completed", refresh.Status().State);
+                Assert.Equal("matched", Assert.Single(refresh.Status().Categories).StoredLibraryVerification);
+
+                var checkpoint = store.Read();
+                checkpoint.NeedsImport = true;
+                store.Write(checkpoint);
+                refresh.Start();
+                await WaitUntilIdle(refresh);
+
+                Assert.Equal(2, imports);
+                Assert.Equal("Error", refresh.Status().State);
+                Assert.Null(Assert.Single(refresh.Status().Categories).StoredLibraryVerification);
+                Assert.NotNull(store.Read().DirtyCategory);
             }
             finally { store.Clear(); store.ClearDiscovery(); store.ClearRecovery(); }
         }
@@ -826,15 +2115,16 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
         }
 
         [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task RetentionRejectsAmbiguousFolderMembership(bool ambiguousRetainedFolders)
+        [InlineData(2, 1)]
+        [InlineData(1, 2)]
+        [InlineData(0, 2)]
+        public async Task RetentionNeverPicksOneOfSeveralFolderIdentities(int retained, int discovered)
         {
             var directory = new TuneInDirectory(() => new PluginConfiguration(), (_, _) => throw new InvalidOperationException());
             var channel = new TuneInChannel(directory);
             var root = new ChannelItemInfo { Id = "root", Name = "Music", Type = ChannelItemType.Folder };
-            var retainedIds = ambiguousRetainedFolders ? new[] { "genre:old-1", "genre:old-2" } : new[] { "genre:old" };
-            var discoveredIds = ambiguousRetainedFolders ? new[] { "genre:new" } : new[] { "genre:new-1", "genre:new-2" };
+            var retainedIds = Enumerable.Range(1, retained).Select(i => "genre:old-" + i).ToArray();
+            var discoveredIds = Enumerable.Range(1, discovered).Select(i => "genre:new-" + i).ToArray();
             var old = new TuneInCategorySnapshot
             {
                 Category = "music", RootId = root.Id,
@@ -842,8 +2132,11 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                 {
                     Id = root.Id,
                     Items = retainedIds.Select(id => new TuneInItemSnapshot
-                    { Id = id, Name = "Genre", Type = "Folder", ContentType = "Song", MediaType = "Audio" }).ToList()
-                } }.Concat(retainedIds.Select(id => new TuneInFolderSnapshot { Id = id })).ToList()
+                    { Id = id, Name = "Genre " + id, PreserveName = true, LockedFields = new[] { MetadataFields.Name },
+                        Type = "Folder", ContentType = "Song", MediaType = "Audio" }).ToList()
+                } }.Concat(retainedIds.Select(id => new TuneInFolderSnapshot { Id = id, Items = new List<TuneInItemSnapshot>
+                    { new TuneInItemSnapshot { Id = "station-" + id.Replace(':', '-'), Name = "Kept", Type = "Media",
+                        ContentType = "Song", MediaType = "Audio" } } })).ToList()
             };
             var staged = await TuneInStagedImport.DiscoverAsync(channel, root,
                 new TuneInCatalogueSession(null, TimeSpan.FromMinutes(1), () => DateTime.UtcNow), CancellationToken.None,
@@ -852,6 +2145,64 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                     Items = id == root.Id
                         ? discoveredIds.Select(folder => new ChannelItemInfo
                         { Id = folder, Name = "Genre", Type = ChannelItemType.Folder }).ToList()
+                        : new List<ChannelItemInfo> { new ChannelItemInfo
+                            { Id = "station-" + id.Replace(':', '-'), Name = "Fresh", Type = ChannelItemType.Media } }
+                }),
+                null, null, (_, _) => false);
+
+            var merged = staged.MergeRetainedCategory("music", old, id => id.Split(':')[0], false);
+
+            var expected = retained == 1 ? retainedIds : retainedIds.Concat(discoveredIds).ToArray();
+            var rootItems = merged.Folders.Single(folder => folder.Id == root.Id).Items;
+            Assert.Equal(expected, rootItems.Select(item => item.Id));
+            Assert.All(rootItems.Where(item => retainedIds.Contains(item.Id)), item =>
+            {
+                Assert.Equal("Genre " + item.Id, item.Name);
+                Assert.True(item.PreserveName);
+                Assert.Equal(new[] { MetadataFields.Name }, item.LockedFields);
+            });
+            Assert.Equal(retainedIds.Concat(discoveredIds).Select(id => "station-" + id.Replace(':', '-')).OrderBy(id => id),
+                merged.Folders.SelectMany(folder => folder.Items).Where(item => item.Type == "Media")
+                    .Select(item => item.Id).OrderBy(id => id));
+        }
+
+        [Theory]
+        [InlineData(ChannelItemType.Media, ChannelItemType.Folder)]
+        [InlineData(ChannelItemType.Folder, ChannelItemType.Media)]
+        public async Task RetentionRejectsConflictingTypesForSameMembership(
+            ChannelItemType retainedType, ChannelItemType discoveredType)
+        {
+            var directory = new TuneInDirectory(() => new PluginConfiguration(), (_, _) => throw new InvalidOperationException());
+            var channel = new TuneInChannel(directory);
+            var root = new ChannelItemInfo { Id = "root", Name = "Music", Type = ChannelItemType.Folder };
+            var old = new TuneInCategorySnapshot
+            {
+                Category = "music", RootId = root.Id,
+                Folders = new List<TuneInFolderSnapshot>
+                {
+                    new TuneInFolderSnapshot
+                    {
+                        Id = root.Id,
+                        Items = new List<TuneInItemSnapshot>
+                        {
+                            new TuneInItemSnapshot
+                            {
+                                Id = "item:old", Name = "Retained", Type = retainedType.ToString(),
+                                ContentType = "Song", MediaType = "Audio"
+                            }
+                        }
+                    }
+                }
+            };
+            if (retainedType == ChannelItemType.Folder)
+                old.Folders.Add(new TuneInFolderSnapshot { Id = "item:old" });
+            var staged = await TuneInStagedImport.DiscoverAsync(channel, root,
+                new TuneInCatalogueSession(null, TimeSpan.FromMinutes(1), () => DateTime.UtcNow), CancellationToken.None,
+                (id, _, _, _) => Task.FromResult(new ChannelItemResult
+                {
+                    Items = id == root.Id
+                        ? new List<ChannelItemInfo> { new ChannelItemInfo
+                            { Id = "item:new", Name = "Discovered", Type = discoveredType } }
                         : new List<ChannelItemInfo>()
                 }),
                 null, null, (_, _) => false);
@@ -859,6 +2210,53 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             var error = Assert.Throws<InvalidOperationException>(() =>
                 staged.MergeRetainedCategory("music", old, id => id.Split(':')[0], false));
             Assert.Contains("ambiguous", error.Message);
+            Assert.Equal("Retained", old.Folders[0].Items[0].Name);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void StagedImportIsIsolatedFromInputAndReturnedItemMutations(bool scoped)
+        {
+            var root = new ChannelItemInfo { Id = "root", Name = "Talk", Type = ChannelItemType.Folder,
+                LockedFields = new[] { MetadataFields.Name } };
+            var station = new TuneInItemSnapshot { Id = "station", Name = "Radio", Type = "Media",
+                ContentType = "Song", MediaType = "Audio", LockedFields = new[] { MetadataFields.Name } };
+            var category = new TuneInCategorySnapshot
+            {
+                RootId = root.Id,
+                Folders = new List<TuneInFolderSnapshot>
+                {
+                    new TuneInFolderSnapshot { Id = root.Id, Items = new List<TuneInItemSnapshot> { station } }
+                }
+            };
+            var staged = TuneInStagedImport.ForChannel(new[] { root }, new[] { category }, CancellationToken.None,
+                null, null, scoped ? root.Id : null);
+            root.Name = "changed";
+            root.Id = "changed-root";
+            root.LockedFields[0] = MetadataFields.Overview;
+            station.Name = "changed";
+            station.Id = "changed-station";
+            station.LockedFields[0] = MetadataFields.Overview;
+            var returnedRoot = Assert.Single(staged.Read(null, CancellationToken.None).Items);
+            Assert.Equal("root", returnedRoot.Id);
+            Assert.Equal("Talk", returnedRoot.Name);
+            Assert.Equal(MetadataFields.Name, Assert.Single(returnedRoot.LockedFields));
+            returnedRoot.Name = "changed again";
+            returnedRoot.LockedFields[0] = MetadataFields.Overview;
+            var freshRoot = Assert.Single(staged.Read(null, CancellationToken.None).Items);
+            Assert.Equal("Talk", freshRoot.Name);
+            Assert.Equal(MetadataFields.Name, Assert.Single(freshRoot.LockedFields));
+            var returnedStation = Assert.Single(staged.Read("root", CancellationToken.None).Items);
+            Assert.Equal("station", returnedStation.Id);
+            Assert.Equal("Radio", returnedStation.Name);
+            Assert.Equal(MetadataFields.Name, Assert.Single(returnedStation.LockedFields));
+            returnedStation.Name = "changed again";
+            returnedStation.LockedFields[0] = MetadataFields.Overview;
+            var freshStation = Assert.Single(staged.Read("root", CancellationToken.None).Items);
+            Assert.Equal("Radio", freshStation.Name);
+            Assert.Equal(MetadataFields.Name, Assert.Single(freshStation.LockedFields));
+            staged.Verify();
         }
 
         [Theory]
@@ -1342,6 +2740,7 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                 Assert.Throws<InvalidOperationException>(() => refresh.UpdateConfiguration(() => { }));
                 Assert.Throws<InvalidOperationException>(() => refresh.Start());
                 Assert.Throws<InvalidOperationException>(() => refresh.InstallArtwork(() => true));
+                await Assert.ThrowsAsync<InvalidOperationException>(() => refresh.RefreshArtwork(new[] { "talk" }));
             }
             finally { release.TrySetResult(true); }
             try
@@ -1354,6 +2753,37 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                 Assert.False(settings.IsLocked);
             }
             finally { File.Delete(path); }
+        }
+
+        [Fact]
+        public async Task ArtworkReapplyUsesMaintenanceWithoutCatalogDiscoveryOrChannelImport()
+        {
+            using var fixture = new ExperimentalImportFixture();
+            using var refresh = fixture.Create(allowScoped: true);
+
+            var categories = await refresh.RefreshArtwork(new[] { "talk" });
+
+            Assert.Equal(new[] { "talk" }, categories);
+            Assert.Equal(new[] { "talk" }, fixture.Artwork);
+            Assert.Equal(0, fixture.Fetches);
+            Assert.Empty(fixture.Manager.Restrictions);
+            Assert.False(refresh.Status().MaintenanceBusy);
+        }
+
+        [Fact]
+        public async Task ArtworkReapplyRejectsInvalidOrDisabledCategories()
+        {
+            using var fixture = new ExperimentalImportFixture();
+            using var refresh = fixture.Create(allowScoped: true);
+
+            foreach (var categories in new[]
+            {
+                new[] { "talk", "talk" }, new[] { "music" }, new[] { "unknown" }, Array.Empty<string>()
+            })
+                await Assert.ThrowsAsync<ArgumentException>(() => refresh.RefreshArtwork(categories));
+
+            Assert.Empty(fixture.Artwork);
+            Assert.Equal(0, fixture.Fetches);
         }
 
         [Fact]
@@ -2024,6 +3454,56 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
         }
 
         [Fact]
+        public async Task ProvisionalImportResetsPhaseToDiscoveringBeforeLaterTimeout()
+        {
+            var config = new PluginConfiguration
+            {
+                SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true,
+                EnableDiscoveryProgressiveImport = true, AllowPartialCatalogImport = true,
+                ProgressiveFirstEntries = 1, ProgressiveMaximumPasses = 1
+            };
+            var path = Path.Combine(Path.GetTempPath(), $"tunein-preview-phase-{Guid.NewGuid():N}.xml");
+            var store = new TuneInRefreshStore(path);
+            var fetches = 0;
+            var phaseDuringSecondFetch = (string)null;
+            TuneInRefresh refresh = null;
+            var directory = new TuneInDirectory(() => config, (request, token) =>
+            {
+                if (++fetches == 1)
+                    return Task.FromResult(XDocument.Parse("<opml><body>"
+                        + "<outline type='audio' guide_id='s1' text='First'/>"
+                        + "<outline type='link' text='Next' URL='https://opml.radiotime.com/Browse.ashx?id=c1'/>"
+                        + "</body></opml>"));
+                phaseDuringSecondFetch = refresh.Status().Phase;
+                throw new TuneInCatalogTimeoutException();
+            });
+            var channel = new TuneInChannel(directory);
+            try
+            {
+                refresh = new TuneInRefresh(directory, store, () => channel,
+                    (c, folder, session, strict, token) => c.GetRefreshChannelItems(folder, session, strict, token),
+                    (_, staged, restriction, token) => { ReadStagedTree(staged, token); return Task.CompletedTask; },
+                    null, allowScopedImport: true);
+                refresh.Start("talk");
+                await WaitUntilIdle(refresh);
+                Assert.Equal(2, fetches);
+                Assert.Equal("Discovering", phaseDuringSecondFetch);
+                Assert.Equal("TimedOut", refresh.Status().State);
+                Assert.Equal(1, refresh.Status().DiscoveryTimeouts);
+                Assert.StartsWith("Discovery timed out; checkpoint saved", refresh.Status().Phase);
+                Assert.Contains("Stopped during: Discovering", refresh.GetFailureLog().Text);
+                Assert.DoesNotContain("Stopped during: Importing", refresh.GetFailureLog().Text);
+            }
+            finally
+            {
+                refresh?.Dispose();
+                store.Clear();
+                store.ClearDiscovery();
+                store.ClearRecovery();
+            }
+        }
+
+        [Fact]
         public async Task InterruptedDiscoveryImportIsReconciledBeforeBuildingFirstBaseline()
         {
             var config = new PluginConfiguration
@@ -2231,6 +3711,16 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                     (_, staged, restriction, token) =>
                     {
                         imports.Add(ReadStagedTree(staged, token)["Talk"].Length);
+                        if (imports.Count == 3)
+                        {
+                            var debts = store.Read().RecoveryDebts;
+                            Assert.Equal(3, debts.Count);
+                            Assert.Equal("discovery", debts[0].Recovery.Phase);
+                            Assert.Equal("discovery", debts[1].Recovery.Phase);
+                            Assert.Equal("import", debts[2].Recovery.Phase);
+                            Assert.Equal(2, debts[0].Recovery.DiscoveryImports.Single().Passes);
+                            Assert.Equal(2, debts[1].Recovery.DiscoveryImports.Single().Passes);
+                        }
                         return Task.CompletedTask;
                     }, null, clock: () => now, allowScopedImport: true);
                 refresh.Start();
@@ -2481,12 +3971,16 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             internal int Version = 1;
             internal int Fetches;
             internal readonly ConcurrentQueue<string> Requests = new ConcurrentQueue<string>();
+            internal Func<CancellationToken, Task> BeforeTalk;
             internal Func<CancellationToken, Task> BeforeSports;
             internal bool BrokenTalk;
+            internal bool BrokenSports;
             internal bool BrokenMusic;
             internal LibraryCleanupTests.LibraryProxy CleanupLibrary;
             internal readonly PluginConfiguration Config;
             internal TuneInChannel Channel => channel;
+            internal TuneInDirectory Directory => directory;
+            internal string RecoveryPath => path + ".recovery";
 
             internal ExperimentalImportFixture(bool includeMusic = false)
             {
@@ -2501,9 +3995,14 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                 {
                     Interlocked.Increment(ref Fetches);
                     Requests.Enqueue(request.Parameters.GetValueOrDefault("c") ?? request.Parameters.GetValueOrDefault("id"));
+                    if (BeforeTalk != null && request.Parameters.GetValueOrDefault("c") == "talk")
+                        await BeforeTalk(token);
                     if (BeforeSports != null && request.Parameters.GetValueOrDefault("c") == "sports")
                         await BeforeSports(token);
                     if (BrokenTalk && request.Parameters.GetValueOrDefault("c") == "talk")
+                        return XDocument.Parse("<opml><body><outline type='link' text='Bad' "
+                            + "URL='https://opml.radiotime.com/Browse.ashx?id=c1&amp;filter=bad%20value'/></body></opml>");
+                    if (BrokenSports && request.Parameters.GetValueOrDefault("c") == "sports")
                         return XDocument.Parse("<opml><body><outline type='link' text='Bad' "
                             + "URL='https://opml.radiotime.com/Browse.ashx?id=c1&amp;filter=bad%20value'/></body></opml>");
                     if (BrokenMusic && request.Parameters.GetValueOrDefault("id") == "g1")
@@ -2540,14 +4039,14 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
 
             internal TuneInRefresh Create(bool allowScoped = false, TimeSpan? timeout = null,
                 TuneInLibraryCleanup cleanup = null, ILogger logger = null, Action lockSettings = null,
-                Func<bool> backupBusy = null, bool experimentalBridge = false) => new TuneInRefresh(directory, Store, () => channel,
+                Func<bool> backupBusy = null, bool experimentalBridge = false, Func<DateTime> clock = null) => new TuneInRefresh(directory, Store, () => channel,
                 (source, folder, session, strict, token) => source.GetRefreshChannelItems(folder, session, strict, token),
                 (source, staged, restriction, token) => experimentalBridge
                     ? source.ImportAsync(staged, token, () =>
                         manager.RefreshChannelContent(source, staged.ImportRefreshLevel, restriction, token), allowChangedToken: true)
                     : TuneInRefreshService.ImportChannel(manager, source, staged, restriction, token),
                 logger, timeoutOverride: timeout ?? TimeSpan.FromSeconds(10), allowScopedImport: allowScoped, libraryCleanup: cleanup,
-                lockSettings: lockSettings, backupBusy: backupBusy,
+                lockSettings: lockSettings, backupBusy: backupBusy, clock: clock,
                 updateArtwork: (_, folder, token) => Artwork.Add(directory.Resolve(directory.Snapshot(), folder).Category),
                 countStations: (_, folder, token) =>
                 {
@@ -2604,6 +4103,292 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                 }
                 await Walk(restriction, restriction == null ? 1 : 2);
             }
+        }
+
+        [Theory]
+        [InlineData(false, false, true)]
+        [InlineData(true, false, true)]
+        [InlineData(true, true, true)]
+        [InlineData(true, false, false)]
+        public async Task OverlapDiscoversNextCategoryOnlyWhenEnabledWhileImportsStaySerialized(
+            bool enabled, bool discoveryImports, bool completeBaseline)
+        {
+            using var fixture = new ExperimentalImportFixture();
+            using var refresh = fixture.Create(allowScoped: true);
+            refresh.Start();
+            await WaitUntilIdle(refresh);
+            Assert.Equal("Completed", refresh.Status().State);
+            if (!completeBaseline)
+            {
+                var checkpoint = fixture.Store.Read();
+                checkpoint.CompleteBaseline = false;
+                fixture.Store.Write(checkpoint);
+            }
+            fixture.Manager.Restrictions.Clear();
+            fixture.Version++;
+            fixture.Config.EnableOverlappedCategoryDiscovery = enabled;
+            fixture.Config.EnableDiscoveryProgressiveImport = discoveryImports;
+            var importStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseImport = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var sportsStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseSports = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var imports = 0;
+            fixture.Manager.BeforeImport = async (_, token) =>
+            {
+                if (Interlocked.Increment(ref imports) == 1)
+                {
+                    importStarted.TrySetResult(true);
+                    await releaseImport.Task.WaitAsync(token);
+                }
+            };
+            fixture.BeforeSports = async token =>
+            {
+                sportsStarted.TrySetResult(true);
+                await releaseSports.Task.WaitAsync(token);
+            };
+            refresh.Start();
+            try
+            {
+                await importStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                if (enabled && !discoveryImports && completeBaseline) await sportsStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                else Assert.False(sportsStarted.Task.IsCompleted);
+                Assert.Single(fixture.Manager.Restrictions);
+                Assert.Equal("talk", Assert.Single(fixture.Store.Read().RecoveryDebts).Category);
+                var browsing = await fixture.Channel.GetChannelItems(new InternalChannelItemQuery(), CancellationToken.None);
+                Assert.Equal(new[] { "Talk", "Sports" }, browsing.Items.Select(item => item.Name));
+                releaseImport.TrySetResult(true);
+                await sportsStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                releaseSports.TrySetResult(true);
+                await WaitUntilIdle(refresh);
+                Assert.Equal("Completed", refresh.Status().State);
+                Assert.Equal(2, fixture.Manager.Restrictions.Count);
+                Assert.Empty(fixture.Store.Read().RecoveryDebts);
+            }
+            finally
+            {
+                releaseImport.TrySetResult(true);
+                releaseSports.TrySetResult(true);
+            }
+        }
+
+        [Fact]
+        public async Task OverlapWaitsUntilOutstandingRecoveryHasBeenReconciled()
+        {
+            using var fixture = new ExperimentalImportFixture();
+            using (var baseline = fixture.Create(allowScoped: true))
+            {
+                baseline.Start();
+                await WaitUntilIdle(baseline);
+            }
+            var checkpoint = fixture.Store.Read();
+            checkpoint.DirtyCategory = "talk";
+            checkpoint.DirtyImportWasScoped = true;
+            fixture.Store.Write(checkpoint);
+            fixture.Config.EnableOverlappedCategoryDiscovery = true;
+            fixture.Version++;
+            var importStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseImport = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var sportsStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            fixture.Manager.BeforeImport = async (_, token) =>
+            {
+                importStarted.TrySetResult(true);
+                await releaseImport.Task.WaitAsync(token);
+            };
+            fixture.BeforeSports = _ =>
+            {
+                sportsStarted.TrySetResult(true);
+                return Task.CompletedTask;
+            };
+            using var refresh = fixture.Create(allowScoped: true);
+            refresh.Start();
+            try
+            {
+                await importStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(sportsStarted.Task.IsCompleted);
+                releaseImport.TrySetResult(true);
+                await WaitUntilIdle(refresh);
+                Assert.True(sportsStarted.Task.IsCompleted);
+                Assert.Equal("Completed", refresh.Status().State);
+            }
+            finally { releaseImport.TrySetResult(true); }
+        }
+
+        [Fact]
+        public async Task OverlapCancellationDrainsBothActivitiesAndRetainsImportDebt()
+        {
+            using var fixture = new ExperimentalImportFixture();
+            using var refresh = fixture.Create(allowScoped: true);
+            refresh.Start();
+            await WaitUntilIdle(refresh);
+            fixture.Manager.Restrictions.Clear();
+            fixture.Version++;
+            fixture.Config.EnableOverlappedCategoryDiscovery = true;
+            var importStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var sportsStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var never = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            fixture.Manager.BeforeImport = async (_, token) =>
+            {
+                importStarted.TrySetResult(true);
+                await never.Task.WaitAsync(token);
+            };
+            fixture.BeforeSports = async token =>
+            {
+                sportsStarted.TrySetResult(true);
+                await never.Task.WaitAsync(token);
+            };
+            refresh.Start();
+            await importStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await sportsStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            refresh.Cancel();
+            await WaitUntilIdle(refresh);
+            Assert.Equal("Cancelled", refresh.Status().State);
+            Assert.Equal("talk", Assert.Single(fixture.Store.Read().RecoveryDebts).Category);
+            Assert.Single(fixture.Manager.Restrictions);
+        }
+
+        [Fact]
+        public async Task FailedImportCancelsAndDrainsOverlappingDiscovery()
+        {
+            using var fixture = new ExperimentalImportFixture();
+            using var refresh = fixture.Create(allowScoped: true);
+            refresh.Start();
+            await WaitUntilIdle(refresh);
+            fixture.Manager.Restrictions.Clear();
+            fixture.Version++;
+            fixture.Config.EnableOverlappedCategoryDiscovery = true;
+            var sportsStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var sportsDrained = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var never = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            fixture.BeforeSports = async token =>
+            {
+                sportsStarted.TrySetResult(true);
+                try { await never.Task.WaitAsync(token); }
+                finally { sportsDrained.TrySetResult(true); }
+            };
+            fixture.Manager.BeforeImport = async (_, token) =>
+            {
+                await sportsStarted.Task.WaitAsync(token);
+                throw new InvalidDataException("Import failed");
+            };
+            refresh.Start();
+            await WaitUntilIdle(refresh);
+            Assert.True(sportsDrained.Task.IsCompleted);
+            Assert.Equal("Error", refresh.Status().State);
+            Assert.Equal("talk", Assert.Single(fixture.Store.Read().RecoveryDebts).Category);
+            Assert.Single(fixture.Manager.Restrictions);
+        }
+
+        [Fact]
+        public async Task PrefetchRejectsSnapshotsAboveItsAdditionalMemoryBudget()
+        {
+            var config = new PluginConfiguration { SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true };
+            var directory = new TuneInDirectory(() => config, (_, __) => throw new InvalidOperationException());
+            var channel = new TuneInChannel(directory);
+            var root = channel.GetCategoryRoot(directory.Snapshot(), "talk");
+            var session = new TuneInCatalogueSession(null, TimeSpan.FromMinutes(1), () => DateTime.UtcNow);
+            await Assert.ThrowsAsync<TuneInPrefetchCapacityException>(() => TuneInStagedImport.DiscoverAsync(
+                channel, root, session, CancellationToken.None,
+                (_, __, ___, ____) => Task.FromResult(new ChannelItemResult
+                {
+                    Items = new List<ChannelItemInfo> { new ChannelItemInfo { Id = "station", Name = "Radio" } }
+                }), null, null, null, maxEstimatedBytes: 1));
+        }
+
+        [Fact]
+        public async Task OverlapFallsBackForSkippedLinksWithoutDoubleCountingThem()
+        {
+            using var fixture = new ExperimentalImportFixture();
+            using var refresh = fixture.Create(allowScoped: true);
+            refresh.Start();
+            await WaitUntilIdle(refresh);
+            fixture.Version++;
+            fixture.BrokenSports = true;
+            fixture.Config.EnableOverlappedCategoryDiscovery = true;
+            refresh.Start();
+            await WaitUntilIdle(refresh);
+            Assert.Equal("Partial", refresh.Status().State);
+            Assert.Equal(1, refresh.Status().SkippedBrowseLinks);
+        }
+
+        [Fact]
+        public async Task CompletedPrefetchDoesNotTimeOutWhileImportContinues()
+        {
+            using var fixture = new ExperimentalImportFixture();
+            using (var baseline = fixture.Create(allowScoped: true))
+            {
+                baseline.Start();
+                await WaitUntilIdle(baseline);
+            }
+            fixture.Version++;
+            fixture.Config.EnableOverlappedCategoryDiscovery = true;
+            fixture.BeforeTalk = token => Task.Delay(TimeSpan.FromMilliseconds(1500), token);
+            var sportsStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            fixture.BeforeSports = _ =>
+            {
+                sportsStarted.TrySetResult(true);
+                return Task.CompletedTask;
+            };
+            fixture.Manager.BeforeImport = async (_, token) =>
+            {
+                await sportsStarted.Task.WaitAsync(token);
+                await Task.Delay(TimeSpan.FromMilliseconds(3000), token);
+                fixture.Manager.BeforeImport = null;
+            };
+            using var refresh = fixture.Create(allowScoped: true, timeout: TimeSpan.FromSeconds(4));
+            refresh.Start();
+            await WaitUntilIdle(refresh);
+            Assert.Equal("Completed", refresh.Status().State);
+        }
+
+        [Fact]
+        public async Task OverlapDiscoveryFailureDoesNotEraseSuccessfullyVerifiedImport()
+        {
+            using var fixture = new ExperimentalImportFixture();
+            using var refresh = fixture.Create(allowScoped: true);
+            refresh.Start();
+            await WaitUntilIdle(refresh);
+            fixture.Manager.Restrictions.Clear();
+            fixture.Version++;
+            fixture.Config.EnableOverlappedCategoryDiscovery = true;
+            fixture.BeforeSports = _ => throw new InvalidDataException("Discovery failed");
+            refresh.Start();
+            await WaitUntilIdle(refresh);
+            Assert.Equal("Error", refresh.Status().State);
+            Assert.Single(fixture.Manager.Restrictions);
+            Assert.Empty(fixture.Store.Read().RecoveryDebts);
+            Assert.Contains(fixture.Category("talk").Folders.SelectMany(folder => folder.Items),
+                item => item.Name == "Radio");
+        }
+
+        [Fact]
+        public async Task EmbyHttpTimeoutIsClassifiedAsCatalogTimeoutWithInnerException()
+        {
+            var emby = new MediaBrowser.Model.Net.HttpException("Connection to https://opml.radiotime.com/Browse.ashx timed out")
+            {
+                IsTimedOut = true
+            };
+            var error = await Assert.ThrowsAsync<TuneInCatalogTimeoutException>(() => TuneInRequests.ReadCatalogAsync(
+                new TuneInRequestPacer(), _ => throw emby, 3, CancellationToken.None, TimeSpan.FromSeconds(90)));
+            Assert.Same(emby, error.InnerException);
+        }
+
+        [Fact]
+        public async Task EmbyHttpFailureWithoutTimeoutStillPropagatesFromCatalogRead()
+        {
+            var emby = new MediaBrowser.Model.Net.HttpException("private-host") { StatusCode = HttpStatusCode.Forbidden };
+            var error = await Assert.ThrowsAsync<MediaBrowser.Model.Net.HttpException>(() => TuneInRequests.ReadCatalogAsync(
+                new TuneInRequestPacer(), _ => throw emby, 3, CancellationToken.None, TimeSpan.FromSeconds(90)));
+            Assert.Same(emby, error);
+        }
+
+        [Fact]
+        public void CatalogClientTimeoutOutlastsPluginResponseDeadline()
+        {
+            var request = TuneInRequests.CreateCatalogRequest("https://opml.radiotime.com/Browse.ashx?id=r100388", CancellationToken.None);
+            Assert.Equal(100000, request.TimeoutMs);
+            Assert.True(request.TimeoutMs > TuneInRequests.CatalogResponseTimeout.TotalMilliseconds);
+            Assert.False(request.ThrowOnErrorResponse);
+            Assert.False(request.BufferContent);
         }
 
         [Theory]
@@ -3556,7 +5341,178 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             Assert.NotEqual(oldSports, fixture.Category("sports").Fingerprint);
             Assert.Equal(sportsId, fixture.Manager.Restrictions.Last());
             Assert.Equal(0, refresh.Status().CategoriesSkipped);
-            Assert.Null(fixture.Store.Read().DirtyCategory);
+            Assert.Equal(stop == "complete" ? null : "talk", fixture.Store.Read().DirtyCategory);
+        }
+
+        [Fact]
+        public async Task InterruptedScopedImportsRetainIndependentDebtsAcrossRestart()
+        {
+            using var fixture = new ExperimentalImportFixture();
+            using (var refresh = fixture.Create(allowScoped: true))
+            {
+                refresh.Start();
+                await WaitUntilIdle(refresh);
+                Assert.Equal("Completed", refresh.Status().State);
+
+                fixture.Version++;
+                fixture.Manager.SkipDescendants = true;
+                refresh.Start("talk");
+                await WaitUntilIdle(refresh);
+                Assert.Equal("Error", refresh.Status().State);
+                Assert.Equal("talk", Assert.Single(fixture.Store.Read().RecoveryDebts).Category);
+
+                var choice = refresh.Start("sports");
+                Assert.True(choice.RecoveryChoiceRequired);
+                refresh.Start("sports", choice.RecoveryId, false);
+                await WaitUntilIdle(refresh);
+                Assert.Equal("Error", refresh.Status().State);
+                Assert.Equal(new[] { "talk", "sports" }, fixture.Store.Read().RecoveryDebts.Select(debt => debt.Category));
+                Assert.Equal(new[] { "talk", "sports" }, refresh.Status().RecoveryDebts.Select(debt => debt.Category));
+                Assert.Equal(fixture.Category("sports").RootId, fixture.Manager.Restrictions.Last());
+            }
+
+            fixture.Manager.SkipDescendants = false;
+            using (var restarted = fixture.Create(allowScoped: true))
+            {
+                var choice = restarted.Start("sports");
+                Assert.True(choice.RecoveryChoiceRequired);
+                restarted.Start("sports", choice.RecoveryId, false);
+                await WaitUntilIdle(restarted);
+                Assert.Equal("Completed", restarted.Status().State);
+                Assert.Contains("outstanding recovery remains", restarted.Status().Phase);
+                Assert.Equal("talk", Assert.Single(fixture.Store.Read().RecoveryDebts).Category);
+
+                restarted.Start("talk");
+                await WaitUntilIdle(restarted);
+                Assert.Equal("Completed", restarted.Status().State);
+                Assert.Empty(fixture.Store.Read().RecoveryDebts);
+                Assert.Null(fixture.Store.Read().DirtyCategory);
+            }
+        }
+
+        [Fact]
+        public async Task UnrelatedPartialRefreshCannotWidenAcrossAnOutstandingScopedDebt()
+        {
+            using var fixture = new ExperimentalImportFixture();
+            fixture.Config.AllowPartialCatalogImport = true;
+            using var refresh = fixture.Create(allowScoped: true);
+            refresh.Start();
+            await WaitUntilIdle(refresh);
+            Assert.Equal("Completed", refresh.Status().State);
+
+            fixture.Version++;
+            fixture.Manager.SkipDescendants = true;
+            refresh.Start("sports");
+            await WaitUntilIdle(refresh);
+            Assert.Equal("Error", refresh.Status().State);
+            Assert.Equal("sports", Assert.Single(fixture.Store.Read().RecoveryDebts).Category);
+            fixture.Manager.SkipDescendants = false;
+            fixture.BrokenTalk = true;
+            var count = fixture.Manager.Restrictions.Count;
+            var status = refresh.Start("talk");
+            Assert.True(status.RecoveryChoiceRequired);
+            refresh.Start("talk", status.RecoveryId, resumeFirst: false);
+            await WaitUntilIdle(refresh);
+            Assert.Equal("Error", refresh.Status().State);
+            Assert.Equal(count, fixture.Manager.Restrictions.Count);
+            Assert.Equal("sports", Assert.Single(fixture.Store.Read().RecoveryDebts).Category);
+        }
+
+        [Fact]
+        public async Task DisablingCategoryWithDebtPreservesCheckpointUntilSettingsAreRestored()
+        {
+            using var fixture = new ExperimentalImportFixture();
+            using var refresh = fixture.Create(allowScoped: true);
+            refresh.Start();
+            await WaitUntilIdle(refresh);
+            fixture.Version++;
+            fixture.Manager.SkipDescendants = true;
+            refresh.Start("talk");
+            await WaitUntilIdle(refresh);
+            Assert.Equal("talk", Assert.Single(fixture.Store.Read().RecoveryDebts).Category);
+            var before = fixture.Store.Read();
+            var fingerprint = before.Categories.Single(category => category.Category == "talk").Fingerprint;
+
+            refresh.UpdateConfiguration(() => fixture.Config.EnableTalk = false);
+            var retained = fixture.Store.Read();
+            Assert.Equal(before.ConfigurationKey, retained.ConfigurationKey);
+            Assert.Equal(fingerprint, retained.Categories.Single(category => category.Category == "talk").Fingerprint);
+            var status = refresh.Status();
+            Assert.True(status.RecoveryConfigurationMismatch);
+            Assert.False(Assert.Single(status.RecoveryDebts).CategoryEnabled);
+            Assert.Throws<InvalidOperationException>(() => refresh.Start("sports"));
+
+            refresh.UpdateConfiguration(() => fixture.Config.EnableTalk = true);
+            Assert.False(refresh.Status().RecoveryConfigurationMismatch);
+            fixture.Manager.SkipDescendants = false;
+            refresh.Start("talk");
+            await WaitUntilIdle(refresh);
+            Assert.Equal("Completed", refresh.Status().State);
+            Assert.Empty(fixture.Store.Read().RecoveryDebts);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task FullRefreshPreservesLegacyUnknownScopeDebtAcrossRestart(bool unassociated)
+        {
+            using var fixture = new ExperimentalImportFixture();
+            using (var baseline = fixture.Create(allowScoped: true))
+            {
+                baseline.Start();
+                await WaitUntilIdle(baseline);
+                Assert.Equal("Completed", baseline.Status().State);
+            }
+
+            var checkpoint = fixture.Store.Read();
+            checkpoint.DirtyCategory = "talk";
+            checkpoint.DirtyImportWasScoped = false;
+            fixture.Store.Write(checkpoint);
+            if (unassociated)
+                fixture.Store.WriteRecovery(new TuneInRefreshRecovery
+                {
+                    ConfigurationKey = checkpoint.ConfigurationKey,
+                    RequestedCategory = "sports",
+                    Phase = "import",
+                    Retries = 1
+                });
+
+            using (var refresh = fixture.Create(allowScoped: true))
+            {
+                refresh.Start();
+                await WaitUntilIdle(refresh);
+                Assert.Equal("Completed", refresh.Status().State);
+                Assert.Contains("outstanding recovery remains", refresh.Status().Phase);
+                var debt = Assert.Single(fixture.Store.Read().RecoveryDebts);
+                Assert.Equal("talk", debt.Category);
+                Assert.False(debt.ImportWasScoped);
+                Assert.Empty(debt.AffectedCategories);
+                var legacyRecovery = fixture.Store.Read().UnassociatedLegacyRecovery;
+                Assert.Equal(unassociated, legacyRecovery != null);
+                if (unassociated)
+                {
+                    Assert.Equal("sports", legacyRecovery.RequestedCategory);
+                    Assert.Equal("import", legacyRecovery.Phase);
+                    Assert.Equal(1, legacyRecovery.Retries);
+                }
+            }
+
+            using var restarted = fixture.Create(allowScoped: true);
+            var status = restarted.Status();
+            var retained = Assert.Single(status.RecoveryDebts);
+            Assert.Equal("talk", retained.Category);
+            Assert.False(retained.ImportWasScoped);
+            Assert.Empty(retained.AffectedCategories);
+            Assert.Equal(unassociated, status.HasUnassociatedRecovery);
+            restarted.UpdateConfiguration(() => fixture.Config.EnableSports = false);
+            Assert.True(restarted.Status().RecoveryConfigurationMismatch);
+            Assert.Throws<InvalidOperationException>(() => restarted.Start("talk"));
+            Assert.Equal(unassociated, fixture.Store.Read().UnassociatedLegacyRecovery != null);
+            Assert.Single(fixture.Store.Read().RecoveryDebts);
+            restarted.UpdateConfiguration(() => fixture.Config.EnableSports = true);
+            Assert.False(restarted.Status().RecoveryConfigurationMismatch);
+            Assert.Equal(unassociated, fixture.Store.Read().UnassociatedLegacyRecovery != null);
+            Assert.Single(fixture.Store.Read().RecoveryDebts);
         }
 
         [Theory]
@@ -4925,7 +6881,7 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                 Assert.True(Assert.Single(partialCheckpoint.Categories).DiscoveryPartial);
                 Assert.All(partialCheckpoint.Categories.SelectMany(saved => saved.Folders).SelectMany(folder => folder.Items),
                     item => Assert.False(item.ForceUpdate));
-                Assert.Null(partialCheckpoint.DirtyCategory);
+                Assert.Equal(baseline == "dirty" ? category : null, partialCheckpoint.DirtyCategory);
                 var checkpointBeforeFailure = File.ReadAllText(path);
 
                 mode = 2;
@@ -5164,9 +7120,10 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
         }
 
         [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task DirtyCountsOnlyNarrowWhenTheImportWasScoped(bool scoped)
+        [InlineData(true, false)]
+        [InlineData(false, false)]
+        [InlineData(true, true)]
+        public async Task DirtyCountsOnlyNarrowWhenTheImportWasScoped(bool scoped, bool unassociatedRecovery)
         {
             var config = new PluginConfiguration
             {
@@ -5193,13 +7150,59 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                 checkpoint.DirtyCategory = "talk";
                 checkpoint.DirtyImportWasScoped = scoped;
                 store.Write(checkpoint);
+                if (unassociatedRecovery)
+                    store.WriteRecovery(new TuneInRefreshRecovery
+                    {
+                        ConfigurationKey = checkpoint.ConfigurationKey, RequestedCategory = "music", Phase = "import"
+                    });
                 using var restored = Create();
-                var statuses = restored.Status().Categories.ToDictionary(category => category.Category);
+                var status = restored.Status();
+                Assert.Equal(unassociatedRecovery, status.HasUnassociatedRecovery);
+                var statuses = status.Categories.ToDictionary(category => category.Category);
                 Assert.Equal("Import needs reconciliation", statuses["talk"].StationCounts.EmbyCountError);
-                if (scoped) Assert.Null(statuses["sports"].StationCounts.EmbyCountError);
+                if (scoped && !unassociatedRecovery) Assert.Null(statuses["sports"].StationCounts.EmbyCountError);
                 else Assert.Equal("Import needs reconciliation", statuses["sports"].StationCounts.EmbyCountError);
+                if (unassociatedRecovery) Assert.Null(statuses["sports"].StationCounts.NotInLatestDiscovery);
             }
-            finally { File.Delete(path); }
+            finally { store.Clear(); }
+        }
+
+        [Fact]
+        public async Task RecoveredRateLimitIsNotReportedAsTheStoppingHttpStatus()
+        {
+            var config = new PluginConfiguration { SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true };
+            var now = DateTime.UtcNow;
+            var pacer = new TuneInRequestPacer(() => now, (wait, _) =>
+            {
+                now += wait;
+                return Task.CompletedTask;
+            });
+            var requests = 0;
+            var path = Path.Combine(Environment.CurrentDirectory, "test-recovered-429-" + Guid.NewGuid().ToString("N"));
+            var store = new TuneInRefreshStore(path);
+            var directory = new TuneInDirectory(() => config, (request, token, timings) =>
+                TuneInRequests.ReadCatalogAsync(pacer, _ => Task.FromResult(new HttpResponseInfo
+                {
+                    StatusCode = ++requests == 1 ? (HttpStatusCode)429 : HttpStatusCode.OK,
+                    Content = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(
+                        "<opml><body><outline type='audio' guide_id='s1' text='Radio'/></body></opml>"))
+                }), 1, token, TimeSpan.FromSeconds(10), timings));
+            var channel = new TuneInChannel(directory);
+            using var refresh = new TuneInRefresh(directory, store, () => channel,
+                (c, folder, session, strict, token) => c.GetRefreshChannelItems(folder, session, strict, token),
+                (_, __, ___, ____) => throw new InvalidOperationException("Import failed."), null, clock: () => now);
+            try
+            {
+                refresh.Start("talk");
+                await WaitUntilIdle(refresh);
+                Assert.True(requests > 1);
+                Assert.Equal("Error", refresh.Status().State);
+                Assert.Null(refresh.Status().LastHttpStatus);
+                var report = refresh.GetFailureLog().Text;
+                Assert.DoesNotContain("\nTuneIn HTTP status:", report);
+                Assert.Contains("Earlier recovered TuneIn HTTP status (not the cause of this stop): 429", report);
+            }
+            finally { store.Clear(); store.ClearDiscovery(); store.ClearRecovery(); }
         }
 
         [Theory]
@@ -5746,7 +7749,7 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                 var recovered = Assert.Single(restored.Status().Categories).StationCounts;
                 Assert.Equal(0, recovered.EmbyStations);
                 Assert.Equal(now, recovered.EmbyCheckedUtc);
-                Assert.Null(recovered.EmbyCountError);
+                Assert.Equal("Import needs reconciliation", recovered.EmbyCountError);
             }
             finally { File.Delete(path); }
         }
@@ -5886,14 +7889,15 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
         }
 
         [Fact]
-        public async Task RefreshFailureReportIsAdminOnlyBoundedAndAvailableOnlyForLatestFailedRun()
+        public async Task RefreshFailureReportIsAdminOnlyBoundedAndTracksLatestRecoveryRun()
         {
             var config = new PluginConfiguration { SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true };
             var fail = true;
+            var successfulResponse = new TaskCompletionSource<XDocument>(TaskCreationOptions.RunContinuationsAsynchronously);
             var directory = new TuneInDirectory(() => config, (_, __) =>
             {
                 if (fail) throw new InvalidOperationException(new string('x', 70 * 1024));
-                return Task.FromResult(XDocument.Parse("<opml><body><outline type='audio' guide_id='s1' text='Radio'/></body></opml>"));
+                return successfulResponse.Task;
             });
             var channel = new TuneInChannel(directory);
             var path = Path.Combine(Path.GetTempPath(), $"tunein-report-{Guid.NewGuid():N}.xml");
@@ -5920,9 +7924,10 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                 fail = false;
                 refresh.Start();
                 Assert.Throws<InvalidOperationException>(() => refresh.GetFailureLog());
+                successfulResponse.SetResult(XDocument.Parse("<opml><body><outline type='audio' guide_id='s1' text='Radio'/></body></opml>"));
                 await WaitUntilIdle(refresh);
                 Assert.Equal("Completed", refresh.Status().State);
-                Assert.Throws<InvalidOperationException>(() => refresh.GetFailureLog());
+                Assert.Equal(refresh.Status().FinishedUtc, refresh.GetFailureLog().FinishedUtc);
             }
             finally { File.Delete(path); }
         }
@@ -6107,9 +8112,17 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                         await WaitUntilIdle(restarted);
                         Assert.Equal("Completed", restarted.Status().State);
                         Assert.Equal(0, restarted.Status().CategoriesSkipped);
-                        Assert.Null(store.Read().DirtyCategory);
+                        Assert.Equal("talk", store.Read().DirtyCategory);
                         Assert.Equal(3, imported.Count);
                         Assert.Equal(new[] { "sports" }, fetched);
+
+                        fetched.Clear();
+                        restarted.Start();
+                        await WaitUntilIdle(restarted);
+                        Assert.Equal("Completed", restarted.Status().State);
+                        Assert.Null(store.Read().DirtyCategory);
+                        Assert.Equal(4, imported.Count);
+                        Assert.Equal(new[] { "talk", "sports" }, fetched);
                     }
                 }
                 finally { File.Delete(path); }
@@ -6136,6 +8149,8 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                 Assert.Throws<UnauthorizedAccessException>(() => service.Post(new StartTuneInRefresh()));
                 Assert.Throws<UnauthorizedAccessException>(() => service.Post(new StartTuneInRefresh { Category = "talk" }));
                 Assert.Throws<UnauthorizedAccessException>(() => service.Post(new CancelTuneInRefresh()));
+                await Assert.ThrowsAsync<UnauthorizedAccessException>(() => service.Post(new RefreshTuneInArtwork()));
+                Assert.Equal("Admin", typeof(RefreshTuneInArtwork).GetCustomAttribute<AuthenticatedAttribute>().Roles);
                 Assert.Throws<UnauthorizedAccessException>(() => service.Post(new SetTuneInSettingsLock { Locked = false }));
                 Assert.Throws<UnauthorizedAccessException>(() => service.Post(new OpenTuneInSettingsPanel()));
                 Assert.Throws<UnauthorizedAccessException>(() => service.Post(new SetTuneInOptionalChecksPreference { Skip = true }));
@@ -6670,7 +8685,7 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
         }
 
         [Fact]
-        public async Task DueScheduleWaitsForInterruptedCategoryReconciliationAcrossRestart()
+        public async Task DueScheduleCanRefreshUnrelatedCategoryWithoutClearingScopedDebt()
         {
             var now = new DateTime(2026, 11, 18, 8, 0, 0, DateTimeKind.Utc);
             var config = new PluginConfiguration
@@ -6717,18 +8732,16 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                 using (var restarted = Create())
                 {
                     restarted.CheckSchedules();
-                    Assert.False(restarted.Status().Busy);
-                    Assert.True(restarted.Status().ScheduleWaitingForRecovery);
-                    Assert.Empty(requests);
-                    Assert.Equal("talk", store.ReadRecovery().RequestedCategory);
-                    Assert.Equal(now, Assert.Single(store.ReadSchedules().Slots).DueUtc);
+                    await WaitUntilIdle(restarted);
+                    Assert.Equal("Completed", restarted.Status().State);
+                    Assert.Equal(new[] { "sports" }, requests);
+                    Assert.Equal("talk", Assert.Single(store.Read().RecoveryDebts).Category);
+                    Assert.Equal(now.AddHours(6), Assert.Single(store.ReadSchedules().Slots).DueUtc);
                     restarted.Start("talk");
                     await WaitUntilIdle(restarted);
                     Assert.True(restarted.Status().State == "Completed", restarted.GetFailureLog()?.Text);
                     Assert.Null(store.Read().DirtyCategory);
-                    restarted.CheckSchedules();
-                    await WaitUntilIdle(restarted);
-                    Assert.Equal(new[] { "talk", "sports" }, requests);
+                    Assert.Equal(new[] { "sports", "talk" }, requests);
                 }
             }
             finally
@@ -6738,6 +8751,97 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                 store.ClearDiscovery();
                 File.Delete(path + ".schedule");
             }
+        }
+
+        [Fact]
+        public async Task DueSchedulesPrioritizeOutstandingScopedRecovery()
+        {
+            var now = new DateTime(2026, 11, 18, 8, 0, 0, DateTimeKind.Utc);
+            using var fixture = new ExperimentalImportFixture();
+            fixture.Config.RefreshSchedules.Add(new CategoryRefreshSchedule { Category = "talk", IntervalHours = 6 });
+            fixture.Config.RefreshSchedules.Add(new CategoryRefreshSchedule { Category = "sports", IntervalHours = 6 });
+            using var refresh = fixture.Create(allowScoped: true, clock: () => now);
+            refresh.Start();
+            await WaitUntilIdle(refresh);
+            refresh.CheckSchedules();
+            fixture.Version++;
+            fixture.Manager.SkipDescendants = true;
+            refresh.Start("talk");
+            await WaitUntilIdle(refresh);
+            Assert.Equal("talk", Assert.Single(fixture.Store.Read().RecoveryDebts).Category);
+            fixture.Manager.SkipDescendants = false;
+            while (fixture.Requests.TryDequeue(out _)) { }
+
+            now = now.AddHours(6);
+            refresh.CheckSchedules();
+            await WaitUntilIdle(refresh);
+            Assert.Equal("talk", fixture.Requests.First());
+            Assert.Empty(fixture.Store.Read().RecoveryDebts);
+            while (fixture.Requests.TryDequeue(out _)) { }
+            refresh.CheckSchedules();
+            await WaitUntilIdle(refresh);
+            Assert.Equal("sports", fixture.Requests.First());
+        }
+
+        [Theory]
+        [InlineData("needs-import", "sports")]
+        [InlineData("root-changed", "sports")]
+        [InlineData("needs-import", "talk")]
+        [InlineData("root-changed", "talk")]
+        public async Task DueScheduleWaitsWhenScopedImportIsNotAvailable(string reason, string scheduledCategory)
+        {
+            var now = new DateTime(2026, 11, 18, 8, 0, 0, DateTimeKind.Utc);
+            using var fixture = new ExperimentalImportFixture();
+            fixture.Config.RefreshSchedules.Add(new CategoryRefreshSchedule { Category = scheduledCategory, IntervalHours = 6 });
+            using var refresh = fixture.Create(allowScoped: true, clock: () => now);
+            refresh.Start();
+            await WaitUntilIdle(refresh);
+            refresh.CheckSchedules();
+            fixture.Version++;
+            fixture.Manager.SkipDescendants = true;
+            refresh.Start("talk");
+            await WaitUntilIdle(refresh);
+            var checkpoint = fixture.Store.Read();
+            Assert.Equal("talk", Assert.Single(checkpoint.RecoveryDebts).Category);
+            if (reason == "needs-import") checkpoint.NeedsImport = true;
+            else
+            {
+                var sports = checkpoint.Categories.Single(category => category.Category == "sports");
+                sports.Folders.Single(folder => folder.Id == sports.RootId).Id = "changed";
+                sports.RootId = "changed";
+                sports.Fingerprint = TuneInStagedImport.Fingerprint(sports.Folders);
+            }
+            fixture.Store.Write(checkpoint);
+            while (fixture.Requests.TryDequeue(out _)) { }
+
+            now = now.AddHours(6);
+            refresh.CheckSchedules();
+            Assert.False(refresh.Status().Busy);
+            Assert.True(refresh.Status().ScheduleWaitingForRecovery);
+            Assert.Empty(fixture.Requests);
+            Assert.Equal(now, Assert.Single(fixture.Store.ReadSchedules().Slots).DueUtc);
+        }
+
+        [Fact]
+        public async Task BaselineRequiredPreservesResumedRecoveryEvidence()
+        {
+            using var fixture = new ExperimentalImportFixture();
+            fixture.Store.WriteRecovery(new TuneInRefreshRecovery
+            {
+                ConfigurationKey = new ConfigurationSnapshot(fixture.Config).Key,
+                RequestedCategory = "talk",
+                Phase = "import"
+            });
+            using var refresh = fixture.Create(allowScoped: true);
+            Assert.True(refresh.Status().HasUnassociatedRecovery);
+            refresh.Start("talk");
+            await WaitUntilIdle(refresh);
+            Assert.Equal("BaselineRequired", refresh.Status().State);
+            var recovery = fixture.Store.ReadRecovery();
+            Assert.NotNull(recovery);
+            Assert.Equal("talk", recovery.RequestedCategory);
+            Assert.Equal("import", recovery.Phase);
+            Assert.True(refresh.Status().HasUnassociatedRecovery);
         }
 
         [Fact]
@@ -7113,8 +9217,15 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                 await WaitUntilIdle(refresh);
                 Assert.Equal("Completed", refresh.Status().State);
                 Assert.Equal(new[] { "sports" }, fetched);
-                Assert.Null(store.Read().DirtyCategory);
+                Assert.Equal("sports", store.Read().DirtyCategory);
                 Assert.Empty(store.Read().PendingCategories);
+
+                fetched.Clear();
+                refresh.Start();
+                await WaitUntilIdle(refresh);
+                Assert.Equal("Completed", refresh.Status().State);
+                Assert.Null(store.Read().DirtyCategory);
+                Assert.Equal(new[] { "sports", "talk" }, fetched);
             }
             finally { File.Delete(path); }
         }
@@ -7198,7 +9309,7 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                 Assert.Equal(expired ? 2 : 1, fetches);
                 Assert.Equal(2, imports);
                 Assert.True(store.Read().Categories.Single().DiscoveryPartial);
-                Assert.Null(store.Read().DirtyCategory);
+                Assert.Equal(expired ? "talk" : null, store.Read().DirtyCategory);
             }
             finally
             {

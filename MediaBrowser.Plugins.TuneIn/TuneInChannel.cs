@@ -285,14 +285,13 @@ namespace MediaBrowser.Plugins.TuneIn
                 throw new InvalidOperationException("Existing TuneIn category exceeds its inventory limit.");
             // Recursive queries over several roots can repeat items reachable through more than one root.
             var rootIds = new HashSet<long>(roots.Select(item => item.InternalId));
-            if (requireExactInventory && items.Any(item => rootIds.Contains(item.InternalId) &&
-                (item.ParentId != roots[0].ParentId || item.ExternalId != roots[0].ExternalId
-                    || item.GetType() != roots[0].GetType())))
-                throw new InvalidOperationException("The stored TuneIn category root has conflicting identities.");
-            if (requireExactInventory && items.GroupBy(item => item.InternalId).Any(group =>
-                group.Any(item => item.ParentId != group.First().ParentId
-                    || item.ExternalId != group.First().ExternalId || item.GetType() != group.First().GetType())))
-                throw new InvalidOperationException("The stored TuneIn inventory contains ambiguous internal identities.");
+            foreach (var group in roots.Concat(items).GroupBy(item => item.InternalId))
+            {
+                var first = group.First();
+                if (group.Skip(1).Any(item => item.ParentId != first.ParentId || item.ExternalId != first.ExternalId
+                    || !SameStoredMetadata(item, first)))
+                    throw new InvalidOperationException("The stored TuneIn inventory contains ambiguous internal identities or metadata.");
+            }
             items = items.Where(item => !rootIds.Contains(item.InternalId))
                 .GroupBy(item => item.InternalId).Select(group => group.First()).ToArray();
             var inventory = roots.Concat(items).ToDictionary(item => item.InternalId);
@@ -310,12 +309,14 @@ namespace MediaBrowser.Plugins.TuneIn
                 }
                 reachable.UnionWith(ancestry);
             }
-            var metadata = (previous?.Folders.SelectMany(folder => folder.Items) ?? Enumerable.Empty<TuneInItemSnapshot>())
-                .ToLookup(item => directory.MembershipKey(snapshot, item.Id), StringComparer.Ordinal);
+            string FolderKey(string id) => string.IsNullOrEmpty(id) ? "" : directory.MembershipKey(snapshot, id);
+            var metadata = (previous?.Folders.SelectMany(folder => folder.Items.Select(item => (Folder: FolderKey(folder.Id), Item: item)))
+                    ?? Enumerable.Empty<(string Folder, TuneInItemSnapshot Item)>())
+                .ToLookup(value => directory.MembershipKey(snapshot, value.Item.Id), StringComparer.Ordinal);
             var folders = new Dictionary<string, TuneInFolderSnapshot>(StringComparer.Ordinal)
             { [rootId] = new TuneInFolderSnapshot { Id = rootId } };
-            var folderItemIds = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal)
-            { [rootId] = new HashSet<string>(StringComparer.Ordinal) };
+            var folderItems = new Dictionary<string, Dictionary<string, BaseItem>>(StringComparer.Ordinal)
+            { [rootId] = new Dictionary<string, BaseItem>(StringComparer.Ordinal) };
             var children = items.ToLookup(item => item.ParentId);
             var pending = new Queue<(long InternalId, string FolderId)>(roots.Select(item => (item.InternalId, rootId)));
             var seen = new HashSet<long>(roots.Select(item => item.InternalId));
@@ -340,25 +341,41 @@ namespace MediaBrowser.Plugins.TuneIn
                         || !TuneInDirectory.GeneratedStation(snapshot, item.ExternalId)))
                         throw new InvalidOperationException("Existing TuneIn category contains an unsupported item type.");
                     var listing = folders[parent.FolderId];
-                    var added = folderItemIds[parent.FolderId].Add(id);
+                    var existingItems = folderItems[parent.FolderId];
+                    var added = !existingItems.TryGetValue(id, out var existingItem);
                     if (requireExactInventory && !added)
                         throw new InvalidOperationException("The stored TuneIn folder contains ambiguous item identities.");
+                    if (!added && !SameStoredMetadata(item, existingItem))
+                        throw new InvalidOperationException("The stored TuneIn folder contains ambiguous item metadata.");
                     if (added)
                     {
-                        var candidates = metadata[directory.MembershipKey(snapshot, id)].ToArray();
+                        existingItems.Add(id, item);
+                        var placements = metadata[directory.MembershipKey(snapshot, id)].ToArray();
+                        var parentKey = FolderKey(parent.FolderId);
+                        var own = placements.Where(value => value.Folder == parentKey).Select(value => value.Item).ToArray();
+                        var candidates = own.Length != 0 ? own : placements.Select(value => value.Item).ToArray();
                         var matching = candidates.Where(value => value.Id == id).ToArray();
+                        var conflicting = matching.Length > 1
+                            && matching.Skip(1).Any(value => !SameSavedMetadata(value, matching[0]));
+                        if (conflicting && own.Length != 0)
+                        {
+                            _logger?.Warn("TuneIn saved metadata conflict in {0}: folder '{1}', item '{2}', {3} saved copies.",
+                                category, parent.FolderId == rootId ? category : directory.Resolve(snapshot, parent.FolderId).Name,
+                                item.Name, matching.Length);
+                            throw new InvalidOperationException("The saved TuneIn item metadata is ambiguous.");
+                        }
                         var savedMetadata = matching.Length != 0 ? matching[0] : candidates.Length == 1 ? candidates[0] : null;
-                        var ambiguous = matching.Length == 0 && candidates.Length > 1
-                            || matching.Length > 1 && matching.Any(value =>
-                                value.Name != matching[0].Name || value.ManagedName != matching[0].ManagedName
-                                || value.PreserveName != matching[0].PreserveName);
+                        // Other folders disagreeing can't describe this placement's name; judge it from the item itself.
+                        var nameHistory = conflicting ? null : savedMetadata;
                         var actualName = item.Name ?? "";
-                        var managedName = savedMetadata?.ManagedName ?? savedMetadata?.Name
-                            ?? directory.Resolve(snapshot, id).Name ?? "";
+                        var signedName = directory.Resolve(snapshot, id).Name ?? "";
+                        var managedName = nameHistory?.ManagedName ?? nameHistory?.Name ?? signedName;
+                        // The name signed into this item's ID is the provider's own, not a user edit.
                         var preserveName = item.IsLocked || (item.LockedFields?.Contains(MetadataFields.Name) ?? false)
-                            || ambiguous || (savedMetadata == null ? actualName != managedName
-                                : actualName != savedMetadata.Name
-                                    || savedMetadata.PreserveName && actualName != managedName);
+                            || (nameHistory == null ? actualName != signedName
+                                : nameHistory.PreserveName
+                                    ? actualName != nameHistory.Name || actualName != managedName
+                                    : actualName != nameHistory.Name && actualName != signedName);
                         listing.Items.Add(new TuneInItemSnapshot
                         {
                             Id = id, Name = actualName, Type = isFolder ? "Folder" : "Media",
@@ -376,7 +393,7 @@ namespace MediaBrowser.Plugins.TuneIn
                         if (!folders.ContainsKey(id))
                         {
                             folders[id] = new TuneInFolderSnapshot { Id = id };
-                            folderItemIds[id] = new HashSet<string>(StringComparer.Ordinal);
+                            folderItems[id] = new Dictionary<string, BaseItem>(StringComparer.Ordinal);
                         }
                         pending.Enqueue((item.InternalId, id));
                     }
@@ -411,7 +428,39 @@ namespace MediaBrowser.Plugins.TuneIn
             return result;
         }
 
+        private static bool SameStoredMetadata(BaseItem left, BaseItem right) =>
+            left.GetType() == right.GetType() && (left.Name ?? "") == (right.Name ?? "")
+            && left.IsLocked == right.IsLocked
+            && new HashSet<MetadataFields>(left.LockedFields ?? Array.Empty<MetadataFields>())
+                .SetEquals(right.LockedFields ?? Array.Empty<MetadataFields>());
+
+        private static bool SameSavedMetadata(TuneInItemSnapshot left, TuneInItemSnapshot right) =>
+            left.Name == right.Name && left.ManagedName == right.ManagedName
+            && left.PreserveName == right.PreserveName && left.ForceUpdate == right.ForceUpdate
+            && left.Type == right.Type && left.MediaType == right.MediaType
+            && left.ContentType == right.ContentType && left.ImageUrl == right.ImageUrl
+            && new HashSet<MetadataFields>(left.LockedFields ?? Array.Empty<MetadataFields>())
+                .SetEquals(right.LockedFields ?? Array.Empty<MetadataFields>());
+
         internal void UpdateCategoryArtwork(string folderId, CancellationToken token)
+        {
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            var outcome = "failed";
+            TuneInDiagnosticsService.RecordOperation("artwork", "library_update", "started", 0);
+            try
+            {
+                UpdateCategoryArtworkCore(folderId, token);
+                outcome = "completed";
+            }
+            catch (OperationCanceledException) { outcome = "cancelled"; throw; }
+            finally
+            {
+                TuneInDiagnosticsService.RecordOperation("artwork", "library_update", outcome,
+                    (int)Math.Min(3600000, timer.ElapsedMilliseconds));
+            }
+        }
+
+        private void UpdateCategoryArtworkCore(string folderId, CancellationToken token)
         {
             if (serverHost == null || library == null) throw new InvalidOperationException("TuneIn artwork services are unavailable.");
             var snapshot = directory.Snapshot();
@@ -526,6 +575,23 @@ namespace MediaBrowser.Plugins.TuneIn
         }
 
         private void UpdateLibraryArtwork(Channel channel)
+        {
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            var outcome = "failed";
+            TuneInDiagnosticsService.RecordOperation("artwork", "library_update", "started", 0);
+            try
+            {
+                UpdateLibraryArtworkCore(channel);
+                outcome = "completed";
+            }
+            finally
+            {
+                TuneInDiagnosticsService.RecordOperation("artwork", "library_update", outcome,
+                    (int)Math.Min(3600000, timer.ElapsedMilliseconds));
+            }
+        }
+
+        private void UpdateLibraryArtworkCore(Channel channel)
         {
             const string provider = "TuneInLibraryArtwork";
             var url = CategoryArtworkUrl(TuneInCategoryArtwork.ChannelArtwork);

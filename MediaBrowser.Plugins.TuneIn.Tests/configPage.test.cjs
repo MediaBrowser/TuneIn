@@ -68,7 +68,7 @@ function harness(manualStatus = false, manualSave = false, manualBackup = false,
         '.progressiveFirstEntries': new Element('input'), '.progressiveMinimumNewEntries': new Element('input'),
         '.progressiveMinimumGrowthPercent': new Element('input'), '.progressiveMinimumIntervalSeconds': new Element('input'),
         '.progressiveMaximumPasses': new Element('input'), '.storedLibraryObservationSeconds': new Element('input') };
-    for (const name of ['.localSource', '.configurationCompleted', '.hideRegionalGenres', '.includeMusicSubgenres', '.allowPartialCatalogImport', '.enableCatalogIdentityDiagnostics', '.captureCatalogErrorResponse', '.verifyStoredLibraryAfterImport', '.allowDirectHlsPlayback', '.enableDiscoveryProgressiveImport', '.progressivePacing', '.categories', '.selectors',
+    for (const name of ['.localSource', '.configurationCompleted', '.hideRegionalGenres', '.includeMusicSubgenres', '.allowPartialCatalogImport', '.enableCatalogIdentityDiagnostics', '.captureCatalogErrorResponse', '.verifyStoredLibraryAfterImport', '.allowDirectHlsPlayback', '.enableOverlappedCategoryDiscovery', '.enableDiscoveryProgressiveImport', '.progressivePacing', '.categories', '.selectors',
         '.loginFields', '.globalFields', '.advancedFields', '.configurationFields', '.button-submit', '.status', '.refreshStatus', '.refreshAnnouncement', '.refreshError',
         '.catalogRefreshPrompt', '.settingsChangeNotice', '.stationDeletionNotice', '.libraryLanguageRefreshNotice', '.playbackSecurityWarning', '.channelScheduleDialog', '.channelScheduleText',
         '.scheduleChanges', '.scheduleCheckStatus', '.scheduleSaveStatus', '.scheduleSaveControls', '.scheduleSettingsSave',
@@ -99,16 +99,17 @@ function harness(manualStatus = false, manualSave = false, manualBackup = false,
         '.refreshImportContents', '.refreshPendingFolders', '.refreshPendingFolderText',
         '.refreshStart', '.refreshCancel', '.refreshLogButton', '.refreshLogMessage', '.refreshFailureLog',
         '.refreshResponseButton', '.refreshResponseCompareButton', '.refreshResponseMessage', '.refreshResponsePreview',
-        ...['Latest', 'Public', 'Capture', 'Packs', 'PackHint', 'PreviewDetails', 'Preview', 'Download',
+        ...['Latest', 'Public', 'PublicLabel', 'Capture', 'Packs', 'PackHint', 'PreviewDetails', 'Preview', 'Download',
             'Delete', 'DeleteAll', 'Repository', 'DraftDetails', 'DraftTitle', 'DraftBody', 'Reviewed', 'Open',
             'Message', 'DraftLink', 'DeleteDialog', 'DeleteTitle', 'DeleteCancel', 'DeleteConfirm',
             'Destination', 'CustomContainer', 'CustomRepository', 'DestinationStatus', 'RepositorySave',
-            'RepositorySaveStatus', 'PackWarning'].map(name => `.diagnostics${name}`),
-        '.tuneInRefreshCategories', '.refreshCategoryNote', '.settingsLocked',
+            'RepositorySaveStatus', 'PackWarning', 'Recording', 'RecordingHelp', 'RecordingStatus', 'Start', 'Stop', 'DeleteRecording', 'DeleteAllRecordings'].map(name => `.diagnostics${name}`),
+        '.tuneInRefreshCategories', '.refreshCategoryNote', '.recoveryPreview', '.recoveryPreviewSummary', '.recoveryPreviewList', '.settingsLocked',
         '.settingsLockState', '.settingsLockStatus', '.refreshQueueNote', '.tuneInRefreshRecoveryDialog', '.refreshRecoveryText',
         '.refreshResumeFirst', '.refreshNewFirst', '.cleanupStatus', '.cleanupError', '.cleanupPreview',
         '.cleanupConfirm', '.cleanupCancel', '.cleanupBack', '.cleanupConfirmation', '.cleanupPreviewText', '.cleanupScope', '.backupStart',
-        '.backupStatus', '.cleanupBackupVerified', '.cleanupStationReference', '.cleanupStationFields', '.cleanupStationSearch', '.cleanupStationSearchStatus', '.cleanupStationResults', '#tuneInReportHint', '#tuneInSettingFieldError']) elements[name] = new Element();
+        '.backupStatus', '.cleanupBackupVerified', '.cleanupStationReference', '.cleanupStationFields', '.cleanupStationSearch', '.cleanupStationSearchStatus', '.cleanupStationResults', '#tuneInReportHint', '#tuneInSettingFieldError', '#diagnosticsScope', '#diagnosticsPublicHint']) elements[name] = new Element();
+    elements['#diagnosticsScope'].value = 'catalog';
     const html = readDashboardHtml();
     elements['.playbackSecurityWarning'].hidden = true;
     elements['.settingsLockRefreshIndicator'] = elements['.settingsLockStatus'].appendChild(new Element('span'));
@@ -200,6 +201,7 @@ function harness(manualStatus = false, manualSave = false, manualBackup = false,
     const cleanup = [];
     const backup = [];
     const artwork = [];
+    const artworkRecovery = { manual: false, requests: [] };
     const artworkStorage = { responses: [], calls: 0 };
     const optionalChecks = [];
     const libraryNames = { requests: [], current: 'TuneIn', manual: false };
@@ -243,9 +245,11 @@ function harness(manualStatus = false, manualSave = false, manualBackup = false,
             else if (options.url.route.startsWith('TuneIn/Localization/')) {
                 localizationRequests.push({ options, ...request });
                 if (localizationFixture && !localizationFixture.manual) {
-                    const name = options.url.route.split('/').pop().split('-')[0].toLowerCase();
-                    let file = path.join(configDir, '..', 'Localization', name + '.json');
-                    if (!fs.existsSync(file)) file = path.join(configDir, '..', 'Localization', 'en.json');
+                    const directory = path.join(configDir, '..', 'Localization');
+                    const available = fs.readdirSync(directory).filter(name => name.endsWith('.json'))
+                        .map(name => name.slice(0, -5));
+                    const name = localization.resolveLocale(options.url.route.split('/').pop(), available);
+                    const file = path.join(directory, name + '.json');
                     request.resolve(JSON.parse(fs.readFileSync(file, 'utf8')));
                 }
             }
@@ -291,6 +295,10 @@ function harness(manualStatus = false, manualSave = false, manualBackup = false,
             else if (options.url.route === 'TuneIn/Artwork/CheckStorage') {
                 artworkStorage.calls++;
                 request.resolve(artworkStorage.responses.shift() || { Writable: true, Message: 'Artwork storage is writable.' });
+            }
+            else if (options.url.route === 'TuneIn/Artwork/Status' && options.url.params && options.url.params.Recover) {
+                artworkRecovery.requests.push({ options, ...request });
+                if (!artworkRecovery.manual) request.resolve({ State: 'idle' });
             }
             else if (options.url.route.startsWith('TuneIn/Artwork/')) artwork.push({ options, ...request });
             else if (options.url.route.startsWith('TuneIn/Cleanup/')) cleanup.push({ options, ...request });
@@ -379,7 +387,7 @@ function harness(manualStatus = false, manualSave = false, manualBackup = false,
     });
 
     return { instance: new PluginView(view), username, latLon, requestInterval, formHandlers, reads, writes, notices, errors, loader,
-        elements, selectors, enhanced, calls, handlers, help, helpSummary, refresh, locks, opens, cleanup, backup, artwork, artworkStorage, optionalChecks, diagnostics, downloads, popups, popupControl, timers, scheduledTasks,
+        elements, selectors, enhanced, calls, handlers, help, helpSummary, refresh, locks, opens, cleanup, backup, artwork, artworkRecovery, artworkStorage, optionalChecks, diagnostics, downloads, popups, popupControl, timers, scheduledTasks,
         viewport, resizeObservers, windowHandlers, header, motionStorage, motionMedia, libraryNames, apiClient: ApiClient, localizationRequests };
 }
 
@@ -391,11 +399,11 @@ test('dashboard loads the current user locale before rendering dynamic category 
     await visit;
     const japanese = JSON.parse(fs.readFileSync(path.join(configDir, '..', 'Localization', 'ja.json'), 'utf8'));
     assert.equal(app.elements['.categories'].childNodes[0].textContent, japanese.strings['categoryLabels.My Favorites']);
-    assert.equal(app.elements['.tuneInLocalizationNotice'].hidden, true);
+    assert.equal(app.elements['.tuneInLocalizationNotice'].textContent, japanese.strings['localization.missingTranslation']);
+    assert.equal(app.elements['.tuneInLocalizationNotice'].hidden, false);
 });
 
-for (const [locale, expected] of [['de-CH', null], ['en-GB', null], ['fr-CA', /anglais/],
-    ['zh-TW', /英文/], ['xx', /not available.*English/]]) {
+for (const [locale, expected] of [['de-CH', null], ['en-GB', null], ['xx', /not available.*English/]]) {
     test(`translation fallback notice reflects availability for ${locale}`, async () => {
         const app = harness(false, false, false, false, false, false, undefined, { locale });
         const visit = app.instance.onResume();
@@ -406,11 +414,37 @@ for (const [locale, expected] of [['de-CH', null], ['en-GB', null], ['fr-CA', /a
         assert.equal(notice.hidden, !expected);
         if (expected) {
             assert.match(notice.textContent, expected);
-            assert.equal(app.elements['.categories'].childNodes[0].textContent, 'My Favorites');
+            const names = { 'fr-CA': 'Mes favoris', 'zh-TW': '我的最愛', xx: 'My Favorites' };
+            assert.equal(app.elements['.categories'].childNodes[0].textContent, names[locale]);
         }
         app.instance.onPause();
     });
 }
+
+test('current draft catalogs show their review notice at the top of the dashboard', async () => {
+    const catalogDir = path.join(configDir, '..', 'Localization');
+    const catalogLocales = fs.readdirSync(catalogDir).filter(name => name.endsWith('.json')
+        && !['en.json', 'de.json'].includes(name)).map(name => name.slice(0, -5)).sort();
+    assert.equal(catalogLocales.length, 15);
+    const localeCases = [
+        ['es-ES', 'es'], ['fr-CA', 'fr'], ['hi-IN', 'hi'], ['it-IT', 'it'], ['ja-JP', 'ja'],
+        ['ko-KR', 'ko'], ['nl-NL', 'nl'], ['pt-PT', 'pt-pt'], ['ru-RU', 'ru'], ['sv-SE', 'sv'],
+        ['tr-TR', 'tr'], ['zh-CN', 'zh-cn'], ['zh-Hans-CN', 'zh-hans'], ['zh-TW', 'zh-tw'],
+        ['zh-Hant-TW', 'zh-hant']
+    ];
+    for (const [locale, catalogLocale] of localeCases) {
+        const app = harness(false, false, false, false, false, false, undefined, { locale });
+        const visit = app.instance.onResume();
+        await settle();
+        app.reads[0].resolve({ SchemaVersion: 1 });
+        await visit;
+        const notice = app.elements['.tuneInLocalizationNotice'];
+        const catalog = JSON.parse(fs.readFileSync(path.join(catalogDir, catalogLocale + '.json'), 'utf8'));
+        assert.equal(notice.hidden, false, locale);
+        assert.equal(notice.textContent, catalog.strings['localization.missingTranslation'], locale);
+        app.instance.onPause();
+    }
+});
 
 test('generated dashboard controls translate without changing values or provider text', async () => {
     const app = harness(true, false, false, false, false, false, undefined, { locale: 'ja' });
@@ -475,7 +509,7 @@ test('partial installed translations retain bundled translations for missing key
     assert.equal(app.elements['.refreshStatus'].textContent, german.strings['inline.d7ac61bc85dba7788671']);
 });
 
-test('a non-English installed catalog suppresses the missing-translation notice', async () => {
+test('a partial non-English installed catalog shows an accurate notice', async () => {
     const app = harness(false, false, false, false, false, false, undefined, { locale: 'fr', manual: true });
     const visit = app.instance.onResume();
     const english = JSON.parse(fs.readFileSync(path.join(configDir, '..', 'Localization', 'en.json'), 'utf8'));
@@ -486,7 +520,28 @@ test('a non-English installed catalog suppresses the missing-translation notice'
     app.reads[0].resolve({ SchemaVersion: 1 });
     await visit;
     assert.equal(app.elements['.categories'].childNodes[0].textContent, 'Mes favoris');
+    assert.equal(app.elements['.tuneInLocalizationNotice'].hidden, false);
+    assert.match(app.elements['.tuneInLocalizationNotice'].textContent, /incomplète.*anglais/);
+    app.instance.onPause();
+});
+
+test('installed translations can complete a partial bundled catalog', async () => {
+    const app = harness(false, false, false, false, false, false, undefined, { locale: 'de', manual: true });
+    const visit = app.instance.onResume();
+    const directory = path.join(configDir, '..', 'Localization');
+    const english = JSON.parse(fs.readFileSync(path.join(directory, 'en.json'), 'utf8'));
+    const german = JSON.parse(fs.readFileSync(path.join(directory, 'de.json'), 'utf8'));
+    const missing = 'categoryLabels.My Favorites';
+    const translated = german.strings[missing];
+    delete german.strings[missing];
+    app.localizationRequests[0].resolve(english);
+    app.localizationRequests[1].resolve(german);
+    app.localizationRequests[2].resolve({ schemaVersion: 1, locale: 'de', strings: { [missing]: translated } });
+    await settle();
+    app.reads[0].resolve({ SchemaVersion: 1 });
+    await visit;
     assert.equal(app.elements['.tuneInLocalizationNotice'].hidden, true);
+    assert.equal(app.elements['.categories'].childNodes[0].textContent, translated);
     app.instance.onPause();
 });
 
@@ -616,13 +671,64 @@ async function diagnosticSelect(app, pack) {
     await request;
 }
 
-test('diagnostic scope offers only the supported catalog capture', () => {
+test('diagnostic scope offers catalog and recorded scopes', () => {
     const html = readDashboardHtml();
     assert.match(html, /<label for="diagnosticsScope">Diagnostic pack scope<\/label><details class="tuneInHelp"><summary aria-label="Help: diagnostic pack scope">/);
     const scope = html.match(/<select is="emby-select" id="diagnosticsScope" aria-describedby="diagnosticsScopeHint">([\s\S]*?)<\/select>/);
     assert.ok(scope);
     assert.deepEqual([...scope[1].matchAll(/<option\b[^>]*>[^<]*<\/option>/g)].map(match => match[0]),
-        ['<option value="catalog" selected>Discovery, refresh and imports</option>']);
+        ['<option value="catalog" selected>Discovery, refresh and imports</option>',
+            '<option value="artwork">Artwork</option>', '<option value="playback">Playback</option>',
+            '<option value="dashboard">Dashboard</option>']);
+});
+
+test('recorded scopes require start and stop before local capture', async () => {
+    const app = await diagnosticsVisit();
+    const scope = app.elements['#diagnosticsScope'];
+    scope.value = 'artwork';
+    scope.handlers.change();
+    assert.equal(app.elements['.diagnosticsCapture'].disabled, true);
+    const start = app.elements['.diagnosticsStart'].click();
+    await settle();
+    assert.deepEqual(JSON.parse(app.diagnostics.at(-1).options.data), { Scope: 'artwork', Action: 'start' });
+    app.diagnostics.at(-1).resolve([{ Scope: 'artwork', State: 'recording' }]);
+    await start;
+    app.diagnostics.at(-1).resolve({ ...diagnosticList(), Recordings: [{ Scope: 'artwork', State: 'recording' }] });
+    await settle();
+    assert.equal(app.elements['.diagnosticsCapture'].disabled, true);
+    const stop = app.elements['.diagnosticsStop'].click();
+    await settle();
+    assert.deepEqual(JSON.parse(app.diagnostics.at(-1).options.data), { Scope: 'artwork', Action: 'stop' });
+    app.diagnostics.at(-1).resolve([{ Scope: 'artwork', State: 'stopped' }]);
+    await stop;
+    app.diagnostics.at(-1).resolve({ ...diagnosticList(), Recordings: [{ Scope: 'artwork', State: 'stopped' }] });
+    await settle();
+    assert.equal(app.elements['.diagnosticsCapture'].disabled, false);
+    const capture = app.elements['.diagnosticsCapture'].click();
+    assert.equal(app.diagnostics.at(-1).options.url.route, 'TuneIn/Diagnostics/Recording/Capture');
+    assert.deepEqual(JSON.parse(app.diagnostics.at(-1).options.data), { Scope: 'artwork' });
+    const pack = diagnosticPack();
+    app.diagnostics.at(-1).resolve(pack);
+    await capture;
+    app.diagnostics.at(-1).resolve({ ...diagnosticList([pack]), Recordings: [{ Scope: 'artwork', State: 'stopped' }] });
+});
+
+test('unreadable recordings can be removed after confirmation without deleting packs', async () => {
+    const app = await diagnosticsVisit();
+    const scope = app.elements['#diagnosticsScope'];
+    app.instance.diagnostics.recordingStorageUnavailable = true;
+    scope.value = 'playback';
+    scope.handlers.change();
+    assert.equal(app.elements['.diagnosticsCapture'].disabled, true);
+    app.elements['.diagnosticsDeleteAllRecordings'].click();
+    assert.equal(app.elements['.diagnosticsDeleteDialog'].open, true);
+    const deletion = app.elements['.diagnosticsDeleteConfirm'].click();
+    await settle();
+    assert.equal(app.diagnostics.at(-1).options.url.route, 'TuneIn/Diagnostics/Recording');
+    assert.deepEqual(JSON.parse(app.diagnostics.at(-1).options.data), { Action: 'delete_all' });
+    app.diagnostics.at(-1).resolve([]);
+    await deletion;
+    app.diagnostics.at(-1).resolve(diagnosticList());
 });
 
 test('Max Station Count shares the theme-aware numeric field styling', () => {
@@ -1067,7 +1173,7 @@ test('every plugin support button sits in a left-aligned action row', () => {
     const rows = [...section.matchAll(/<div class="(tuneInRefreshActions|tuneInRecoveryActions)">([\s\S]*?)<\/div>/g)];
     const grouped = rows.reduce((count, row) => count + (row[2].match(/<button\b/g) || []).length, 0);
     assert.equal(grouped, (section.match(/<button\b/g) || []).length);
-    assert.equal(grouped, 8);
+    assert.equal(grouped, 12);
     assert.match(html, /\.tuneInDiagnostics \.tuneInRefreshActions, \.diagnosticsDeleteDialog \.tuneInRecoveryActions \{\s*justify-content: flex-start;/);
     assert.match(html, /\.tuneInRefreshActions \{\s*justify-content: center;/);
 });
@@ -1880,6 +1986,7 @@ test('API request interval validates and saves the shared catalog pacing setting
 
 test('discovery controls default missing station limits and preserve saved limits', async () => {
     for (const [config, maximum, depth] of [[{}, 1000, 10], [{ MaxStationCount: null }, '', 10],
+        [{ MaxStationCountUnlimited: true }, '', 10],
         [{ MaxStationCount: 500 }, 500, 10],
         [{ MaxStationCount: 4000, TraversalDepthLimit: 50 }, 4000, 50]]) {
         const app = harness();
@@ -1890,6 +1997,7 @@ test('discovery controls default missing station limits and preserve saved limit
         assert.equal(app.elements['.traversalDepthLimit'].value, depth);
         app.formHandlers.submit({ preventDefault() {} });
         assert.equal(app.writes[0].config.MaxStationCount, maximum === '' ? null : maximum);
+        assert.equal(app.writes[0].config.MaxStationCountUnlimited, maximum === '');
         assert.equal(app.writes[0].config.TraversalDepthLimit, depth);
         await settle();
         assert.equal(app.elements['.maxStationCount'].disabled, true);
@@ -1904,11 +2012,11 @@ test('discovery controls reject invalid values and save inclusive boundaries and
     await visit;
     const cap = app.elements['.maxStationCount'];
     const depth = app.elements['.traversalDepthLimit'];
-    for (const value of ['4', '10001', '1.5', 'abc']) {
+    for (const value of ['4', '100001', '1.5', 'abc']) {
         cap.value = value;
         app.formHandlers.submit({ preventDefault() {} });
         assert.equal(app.writes.length, 0);
-        assert.match(app.elements['.status'].textContent, /5 to 10000/);
+        assert.match(app.elements['.status'].textContent, /5 to 100000/);
     }
     cap.value = '';
     for (const value of ['', '2', '51', '3.5']) {
@@ -1917,13 +2025,14 @@ test('discovery controls reject invalid values and save inclusive boundaries and
         assert.equal(app.writes.length, 0);
         assert.match(app.elements['.status'].textContent, /3 to 50/);
     }
-    for (const [maximum, limit] of [['', 3], ['5', 50], ['10000', 5]]) {
+    for (const [maximum, limit] of [['', 3], ['5', 50], ['100000', 5]]) {
         const toggle = app.elements['.settingsLocked'];
         if (toggle.checked) { toggle.checked = false; await toggle.handlers.change(); }
         cap.value = maximum;
         depth.value = String(limit);
         app.formHandlers.submit({ preventDefault() {} });
         assert.equal(app.writes.at(-1).config.MaxStationCount, maximum === '' ? null : Number(maximum));
+        assert.equal(app.writes.at(-1).config.MaxStationCountUnlimited, maximum === '');
         assert.equal(app.writes.at(-1).config.TraversalDepthLimit, limit);
         await settle();
     }
@@ -2142,6 +2251,27 @@ test('stored-library observation is opt-in and follows the settings lock', async
     assert.match(html, /class="verifyStoredLibraryAfterImport" aria-describedby="tuneInStoredLibraryVerificationHint" disabled/);
     assert.match(html, /id="tuneInStoredLibraryObservationSeconds"[^>]*min="5" max="600"/);
     assert.match(html, /id="tuneInStoredLibraryVerificationHint"[^>]*>Off by default/);
+});
+
+test('overlapped discovery is opt-in, saved, restored and locked', async () => {
+    const app = harness();
+    const visit = app.instance.onResume();
+    app.reads[0].resolve({});
+    await visit;
+    const control = app.elements['.enableOverlappedCategoryDiscovery'];
+    assert.equal(control.checked, false);
+    assert.equal(control.disabled, false);
+    control.checked = true;
+    app.formHandlers.submit({ preventDefault() {} });
+    assert.equal(app.writes[0].config.EnableOverlappedCategoryDiscovery, true);
+    await settle();
+    assert.equal(control.disabled, true);
+    app.instance.onPause();
+    const reopened = app.instance.onResume();
+    app.reads[1].resolve({ EnableOverlappedCategoryDiscovery: true });
+    await reopened;
+    assert.equal(control.checked, true);
+    assert.match(readDashboardHtml(), /class="enableOverlappedCategoryDiscovery" aria-describedby="tuneInOverlapDiscoveryHint" disabled/);
 });
 
 test('direct HLS playback is off by default and loads, saves and locks with advanced settings', async () => {
@@ -4408,6 +4538,23 @@ test('cleanup preview uses the right plural forms for each count', async () => {
     }
 });
 
+test('cleanup preview uses translated mixed plural forms', async () => {
+    const app = harness(true, false, false, false, false, false, undefined, { locale: 'ru-RU' });
+    const visit = app.instance.onResume();
+    await settle();
+    app.reads[0].resolve({ SchemaVersion: 1, ConfigurationCompleted: true, EnableTalk: true });
+    app.refresh[0].resolve({ SettingsLocked: false, Categories: [{ Category: 'talk', Name: 'Talk' }] });
+    await visit;
+    await open(app.elements['.maintenanceSection']);
+    app.elements['.cleanupScope'].value = 'talk';
+    app.elements['.cleanupScope'].handlers.change();
+    const preview = app.elements['.cleanupPreview'].handlers.click();
+    app.cleanup[0].resolve({ Token: 'preview', Scope: 'Talk', Folders: 2, Stations: 5 });
+    await preview;
+    assert.match(app.elements['.cleanupPreviewText'].textContent, /папок — 2, записей станций — 5/);
+    app.instance.onPause();
+});
+
 test('maintenance previews before confirming and blocks settings and refresh until cleanup stops', async () => {
     const app = harness(true);
     const visit = app.instance.onResume();
@@ -5375,6 +5522,114 @@ test('scoped reconciliation highlights only the affected category and overall re
     assert.equal(app.elements['.refreshOverall'].textContent, ' - Overall: refresh needed');
 });
 
+test('recovery preview shows each outstanding scope including disabled categories', async () => {
+    const app = harness(true);
+    const visit = app.instance.onResume();
+    app.elements['.refreshSummary'].handlers.click({ preventDefault() {} });
+    app.reads[0].resolve({ SchemaVersion: 1, ConfigurationCompleted: true });
+    app.refresh[0].resolve({ State: 'Completed', SettingsLocked: true, HasCompleteBaseline: true,
+        DirtyCategory: 'talk', DirtyImportWasScoped: true,
+        RecoveryDebts: [
+            { Category: 'talk', Name: 'Talk', ImportWasScoped: true, CategoryEnabled: true },
+            { Category: 'talk', Name: 'Talk', ImportWasScoped: true, CategoryEnabled: true },
+            { Category: 'sports', Name: 'Sports', ImportWasScoped: true, CategoryEnabled: true },
+            { Category: 'music', Name: 'Music', ImportWasScoped: true, CategoryEnabled: false }
+        ],
+        HasUnassociatedRecovery: true,
+        Categories: [{ Category: 'talk', Name: 'Talk', State: 'Imported' },
+            { Category: 'sports', Name: 'Sports', State: 'Imported' }] });
+    await visit;
+    assert.match(app.instance.refreshCategoryRows.get('sports').caption.textContent, /reconciliation needed/);
+    assert.match(app.elements['.refreshCategoryNote'].textContent, /Outstanding recovery debts: 4\./);
+    assert.match(app.elements['.refreshCategoryNote'].textContent, /Talk was interrupted/);
+    assert.match(app.elements['.refreshCategoryNote'].textContent, /Sports was interrupted/);
+    assert.match(app.elements['.refreshCategoryNote'].textContent, /Music is disabled/);
+    assert.match(app.elements['.refreshCategoryNote'].textContent, /recovery record from an interrupted refresh is not linked/);
+    assert.match(app.elements['.refreshCategoryNote'].textContent, /normal Emby import, not TuneIn cleanup/);
+    const control = app.instance.refreshCategoryRows.get('sports').control;
+    assert.equal(control.textContent, 'Reconcile');
+    assert.equal(control.attributes['aria-label'], 'Reconcile Sports');
+    const action = control.handlers.click();
+    assert.equal(app.refresh[1].options.url.route, 'TuneIn/Refresh/Start');
+    assert.equal(app.refresh[1].options.url.params.Category, 'sports');
+    app.refresh[1].resolve({ State: 'Running', Busy: true, ActiveRequest: 'sports' });
+    await action;
+});
+
+test('unknown channel-wide recovery is not presented as cleared by refreshing enabled categories', async () => {
+    const app = harness(true);
+    const visit = app.instance.onResume();
+    app.elements['.refreshSummary'].handlers.click({ preventDefault() {} });
+    app.reads[0].resolve({ SchemaVersion: 1, ConfigurationCompleted: true });
+    app.refresh[0].resolve({ State: 'Completed', HasCompleteBaseline: true,
+        RecoveryDebts: [{ Category: 'talk', Name: 'Talk', ImportWasScoped: false,
+            CategoryEnabled: true, AffectedCategories: [] }],
+        Categories: [{ Category: 'talk', Name: 'Talk', State: 'Imported' }] });
+    await visit;
+    assert.match(app.elements['.refreshCategoryNote'].textContent, /unknown scope/i);
+    assert.match(app.elements['.refreshCategoryNote'].textContent, /remains outstanding/i);
+    assert.equal(app.elements['.recoveryPreview'].hidden, false);
+    assert.match(app.elements['.recoveryPreviewList'].textContent, /unknown scope/i);
+});
+
+test('unreadable identity state leaves guidance visible and blocks refresh and cleanup', async () => {
+    const app = harness(true);
+    const visit = app.instance.onResume();
+    app.elements['.refreshSummary'].handlers.click({ preventDefault() {} });
+    app.reads[0].resolve({ SchemaVersion: 1, ConfigurationCompleted: true });
+    app.refresh[0].resolve({ State: 'NeverRun', IdentityStateUnavailable: true,
+        Categories: [{ Category: 'talk', Name: 'Talk', State: 'Status unavailable' }] });
+    await visit;
+    assert.match(app.elements['.refreshCategoryNote'].textContent, /Preserve the state files/);
+    assert.match(app.elements['.refreshCategoryNote'].textContent, /restore a matching backup/i);
+    assert.equal(app.elements['.refreshStart'].disabled, true);
+    assert.equal(app.elements['.cleanupScope'].disabled, true);
+});
+
+test('channel-wide recovery preview lists affected and disabled categories', async () => {
+    const app = harness(true);
+    const visit = app.instance.onResume();
+    app.elements['.refreshSummary'].handlers.click({ preventDefault() {} });
+    app.reads[0].resolve({ SchemaVersion: 1, ConfigurationCompleted: true });
+    app.refresh[0].resolve({ State: 'Completed', HasCompleteBaseline: true,
+        RecoveryDebts: [{ Category: 'talk', Name: 'Talk', ImportWasScoped: false,
+            CategoryEnabled: true, AffectedCategories: ['talk', 'sports'] }],
+        Categories: [{ Category: 'talk', Name: 'Talk', State: 'Imported' }] });
+    await visit;
+    assert.match(app.elements['.refreshCategoryNote'].textContent, /Affected categories: Talk, Sports/);
+    assert.match(app.elements['.refreshCategoryNote'].textContent, /Sports is disabled/);
+    assert.doesNotMatch(app.elements['.refreshCategoryNote'].textContent, /unknown scope/i);
+    assert.match(app.elements['.recoveryPreviewList'].textContent, /Affected categories: Talk, Sports/);
+    assert.match(app.elements['.recoveryPreviewList'].textContent, /Sports is disabled/);
+});
+
+test('configuration-mismatched recovery is visible and prevents refresh', async () => {
+    const app = harness(true);
+    const visit = app.instance.onResume();
+    app.elements['.refreshSummary'].handlers.click({ preventDefault() {} });
+    app.reads[0].resolve({ SchemaVersion: 1, ConfigurationCompleted: true });
+    app.refresh[0].resolve({ State: 'Completed', HasCompleteBaseline: true,
+        RecoveryConfigurationMismatch: true,
+        RecoveryDebts: [{ Category: 'talk', Name: 'Talk', ImportWasScoped: true, CategoryEnabled: false }],
+        Categories: [{ Category: 'sports', Name: 'Sports', State: 'Imported' }] });
+    await visit;
+    assert.match(app.elements['.refreshCategoryNote'].textContent, /different saved configuration/);
+    assert.equal(app.elements['.refreshStart'].disabled, true);
+    assert.equal(app.instance.refreshCategoryRows.get('sports').control.disabled, true);
+});
+
+test('interrupted settings migration explains how to restore browsing', async () => {
+    const app = harness(true);
+    const visit = app.instance.onResume();
+    app.elements['.refreshSummary'].handlers.click({ preventDefault() {} });
+    app.reads[0].resolve({ SchemaVersion: 1, ConfigurationCompleted: true });
+    app.refresh[0].resolve({ State: 'Completed', RecoveryConfigurationMismatch: true,
+        ConfigurationChangeInterrupted: true, Categories: [] });
+    await visit;
+    assert.match(app.elements['.refreshCategoryNote'].textContent, /Restore and save the previous settings/);
+    assert.equal(app.elements['.refreshStart'].disabled, true);
+});
+
 test('Catalog Refresh aggregates category outcomes even while collapsed', async () => {
     const categories = states => states.map((state, index) => ({ Category: String(index), Name: String(index), State: state }));
     for (const [status, outcome, text] of [
@@ -5930,11 +6185,13 @@ test('background artwork validation errors remain visible and do not offer insta
     app.instance.onPause();
 });
 
-test('leaving during background validation discards the completed candidate', async () => {
-    const app = harness(true);
+test('verification completed while away is retained and can be reviewed after return', async () => {
+    const app = harness(true, false, false, true);
     const visit = app.instance.onResume();
     app.reads[0].resolve({});
     app.refresh[0].resolve({ State: 'NeverRun', Categories: [] });
+    await settle();
+    app.opens[0].resolve({ Locked: false });
     await visit;
     const file = app.elements['.artworkFile'];
     file.files = [new File(['test'], 'pack.zip', { type: 'application/zip' })];
@@ -5950,11 +6207,26 @@ test('leaving during background validation discards the completed candidate', as
         Token: 'abc', Scope: 'locations', Name: 'Sample', ImageCount: 1, ScanStatus: 'Clean'
     } });
     await settle();
-    const discard = app.artwork.find(request => request.options.url.route === 'TuneIn/Artwork/Discard');
-    assert.equal(JSON.parse(discard.options.data).Token, 'abc');
-    discard.resolve({});
     await upload;
+    assert.equal(app.artwork.some(request => request.options.url.route === 'TuneIn/Artwork/Discard'), false);
+    assert.equal(app.instance.artworkPending.Token, 'abc');
+    const revisit = app.instance.onResume();
+    app.reads[1].resolve({});
+    app.refresh[1].resolve({ State: 'NeverRun', SettingsLocked: true, Categories: [] });
+    await settle();
+    app.opens[1].resolve({ Locked: true });
+    await revisit;
+    await settle();
     assert.notEqual(app.elements['.artworkConfirmDialog'].open, true);
+    assert.match(app.elements['.artworkUploadMessage'].textContent, /Unlock settings/);
+    const toggle = app.elements['.settingsLocked'];
+    toggle.checked = false;
+    const unlock = toggle.handlers.change();
+    app.locks[0].resolve({ Locked: false });
+    await unlock;
+    assert.equal(app.elements['.artworkConfirmDialog'].open, true);
+    assert.match(app.elements['.artworkConfirmText'].textContent, /Sample/);
+    app.instance.onPause();
 });
 
 test('artwork selection can be cancelled before upload and reports plain-text validation errors', async () => {
@@ -6149,7 +6421,7 @@ test('artwork installation requires unscanned approval and Later never starts re
     app.elements['.artworkRefreshLater'].click();
     assert.equal(app.elements['.artworkRefreshDialog'].open, false);
     assert.equal(app.refresh.filter(value => value.options.type === 'POST').length, 0);
-    assert.match(app.elements['.artworkUploadMessage'].textContent, /No refresh was started/);
+    assert.match(app.elements['.artworkUploadMessage'].textContent, /No artwork was reapplied/);
     app.instance.onPause();
 });
 
@@ -6183,9 +6455,14 @@ for (const choice of ['Now', 'Later']) {
             const refresh = app.elements['.artworkRefresh' + choice].click();
             const starts = app.refresh.filter(value => value.options.type === 'POST');
             if (choice === 'Now') {
-                assert.equal(starts.length, 1);
-                starts[0].resolve({ ...status, SettingsLocked: true, Busy: true, ActiveRequest: 'music' });
+                assert.equal(starts.length, 0);
+                const apply = app.artwork.find(value => value.options.url.route === 'TuneIn/Artwork/Refresh');
+                assert.deepEqual(JSON.parse(apply.options.data).Categories, ['music']);
+                apply.resolve({ Categories: ['music'] });
+                await settle();
+                app.refresh[2].resolve({ ...status, SettingsLocked: true, MaintenanceBusy: false });
                 await refresh;
+                assert.match(app.elements['.artworkUploadMessage'].textContent, /Artwork reapply completed.*Music/);
             } else assert.equal(starts.length, 0);
             assert.equal(app.instance.setupDirty, hasSettingsEdit);
             assert.equal(app.elements['.settingsChangeNotice'].hidden, !hasSettingsEdit);
@@ -6256,7 +6533,7 @@ test('artwork installation still reports and retries a post-install status failu
     app.instance.onPause();
 });
 
-test('artwork refresh queues affected enabled categories including language for genres', async () => {
+test('artwork reapply targets affected enabled categories without catalog refresh or import', async () => {
     const app = harness(true);
     const status = await prepareArtworkUpload(app, 'Clean');
     const install = app.elements['.artworkInstall'].click();
@@ -6268,22 +6545,19 @@ test('artwork refresh queues affected enabled categories including language for 
     assert.equal(app.elements['.globalFields'].disabled, true);
     const refresh = app.elements['.artworkRefreshNow'].click();
     assert.equal(app.elements['.artworkRefreshDialog'].open, false);
-    assert.equal(app.elements['.refreshSummary'].focused, true);
-    assert.equal(app.elements['.refreshSummary'].scrollOptions.block, 'start');
-    const starts = () => app.refresh.filter(value => value.options.type === 'POST');
-    assert.equal(starts()[0].options.url.params.Category, 'music');
-    starts()[0].resolve({ ...status, Busy: true, ActiveRequest: 'music', QueueSlotsAvailable: 2 });
+    const apply = app.artwork.find(value => value.options.url.route === 'TuneIn/Artwork/Refresh');
+    assert.deepEqual(JSON.parse(apply.options.data).Categories, ['music', 'language']);
+    assert.equal(app.refresh.filter(value => value.options.type === 'POST').length, 0);
+    apply.resolve({ Categories: ['music', 'language'] });
     await settle();
-    assert.equal(starts()[1].options.url.params.Category, 'language');
-    starts()[1].resolve({ ...status, Busy: true, ActiveRequest: 'music', QueueSlotsAvailable: 1, QueuedRequests: ['language'] });
+    app.refresh[2].resolve({ ...status, SettingsLocked: true, MaintenanceBusy: false });
     await refresh;
-    assert.match(app.elements['.artworkUploadMessage'].textContent, /started or queued/);
-    assert.equal(starts().length, 2);
-    assert.equal(app.elements['.refreshSummary'].scrollCount, 2);
+    assert.match(app.elements['.artworkUploadMessage'].textContent, /Artwork reapply completed.*Music.*By Language/);
+    assert.equal(app.refresh.filter(value => value.options.type === 'POST').length, 0);
     app.instance.onPause();
 });
 
-test('artwork refresh reports every affected category that could not start', async () => {
+test('artwork reapply reports failed affected categories without sending a catalog refresh', async () => {
     const app = harness(true);
     const status = await prepareArtworkUpload(app, 'Clean');
     const install = app.elements['.artworkInstall'].handlers.click();
@@ -6293,18 +6567,17 @@ test('artwork refresh reports every affected category that could not start', asy
     app.refresh[1].resolve(status);
     await install;
     const refresh = app.elements['.artworkRefreshNow'].handlers.click();
-    app.elements['.maintenanceSummary'].focus();
-    app.refresh.find(value => value.options.type === 'POST').reject(new Error('unavailable'));
+    app.artwork.find(value => value.options.url.route === 'TuneIn/Artwork/Refresh').reject(new Error('maintenance busy'));
+    await settle();
+    app.refresh[2].resolve({ ...status, SettingsLocked: true, MaintenanceBusy: true });
     await refresh;
-    assert.match(app.elements['.artworkUploadMessage'].textContent, /Pack installed.*Music, By Language/);
-    assert.match(app.elements['.refreshError'].textContent, /Pack installed.*Music, By Language/);
-    assert.equal(app.elements['.refreshError'].attributes['data-error'], 'true');
-    assert.equal(app.elements['.refreshSummary'].scrollCount, 1);
-    assert.equal(app.refresh.filter(value => value.options.type === 'POST').length, 1);
+    assert.match(app.elements['.artworkUploadMessage'].textContent, /Pack installed, but artwork could not be applied to: Music, By Language/);
+    assert.match(app.elements['.artworkUploadMessage'].textContent, /maintenance busy/);
+    assert.equal(app.refresh.filter(value => value.options.type === 'POST').length, 0);
     app.instance.onPause();
 });
 
-test('artwork refresh moves to visible baseline requirements without bypassing the first-refresh gate', async () => {
+test('artwork reapply does not require or bypass the catalog baseline gate', async () => {
     const app = harness(true);
     const status = await prepareArtworkUpload(app, 'Clean');
     const install = app.elements['.artworkInstall'].click();
@@ -6313,16 +6586,21 @@ test('artwork refresh moves to visible baseline requirements without bypassing t
     await settle();
     app.refresh[1].resolve({ ...status, SettingsLocked: true, HasCompleteBaseline: false });
     await install;
-    app.elements['.artworkRefreshNow'].click();
-    assert.equal(app.instance.refreshSection.open, true);
-    assert.equal(app.elements['.refreshSummary'].focused, true);
-    assert.match(app.elements['.refreshError'].textContent, /Music, By Language.*Refresh all enabled categories.*baseline/);
+    const refresh = app.elements['.artworkRefreshNow'].click();
+    const apply = app.artwork.find(value => value.options.url.route === 'TuneIn/Artwork/Refresh');
+    assert.deepEqual(JSON.parse(apply.options.data).Categories, ['music', 'language']);
+    assert.equal(app.instance.refreshSection.open, false);
     assert.equal(app.refresh.filter(value => value.options.type === 'POST').length, 0);
     assert.equal(app.instance.settingsLocked, true);
+    apply.resolve({ Categories: ['music', 'language'] });
+    await settle();
+    app.refresh[2].resolve({ ...status, SettingsLocked: true, HasCompleteBaseline: false });
+    await refresh;
+    assert.match(app.elements['.artworkUploadMessage'].textContent, /Artwork reapply completed/);
     app.instance.onPause();
 });
 
-test('upload completion after leaving the page discards staging and re-enables upload on return', async () => {
+test('upload completion after returning preserves the candidate for confirmation', async () => {
     const app = harness(true);
     const visit = app.instance.onResume();
     app.reads[0].resolve({});
@@ -6342,10 +6620,146 @@ test('upload completion after leaving the page discards staging and re-enables u
     app.artwork.find(request => request.options.url.route === 'TuneIn/Artwork/Upload')
         .resolve({ Token: 'abc', ScanStatus: 'Clean' });
     await settle();
-    app.artwork.find(request => request.options.url.route === 'TuneIn/Artwork/Discard').resolve({});
     await upload;
     assert.equal(app.elements['.artworkUpload'].disabled, false);
-    assert.equal(app.elements['.artworkConfirmDialog'].open, undefined);
+    assert.equal(app.elements['.artworkConfirmDialog'].open, true);
+    assert.equal(app.artwork.some(request => request.options.url.route === 'TuneIn/Artwork/Discard'), false);
+    app.instance.onPause();
+});
+
+test('a newly opened settings view reconnects to an existing artwork verification', async () => {
+    const app = harness(true);
+    app.artworkRecovery.manual = true;
+    const visit = app.instance.onResume();
+    app.reads[0].resolve({});
+    app.refresh[0].resolve({ State: 'NeverRun', SettingsLocked: true, Categories: [] });
+    await visit;
+    app.artworkRecovery.requests[0].resolve({ State: 'scanning', Operation: 'recovered' });
+    await settle();
+    const status = app.artwork.find(request => request.options.url.params && request.options.url.params.Operation === 'recovered');
+    status.resolve({ State: 'awaiting confirmation', Result: {
+        Token: 'abc', Scope: 'locations', Name: 'Recovered pack', ImageCount: 1, ScanStatus: 'Clean'
+    } });
+    await settle();
+    await settle();
+    assert.match(app.elements['.artworkUploadMessage'].textContent, /Unlock settings/);
+    assert.notEqual(app.elements['.artworkConfirmDialog'].open, true);
+    const toggle = app.elements['.settingsLocked'];
+    toggle.checked = false;
+    const unlock = toggle.handlers.change();
+    app.locks[0].resolve({ Locked: false });
+    await unlock;
+    assert.equal(app.elements['.artworkConfirmDialog'].open, true);
+    assert.match(app.elements['.artworkConfirmText'].textContent, /Recovered pack/);
+    app.instance.onPause();
+});
+
+test('verification progress continues after pausing and resuming the same view', async () => {
+    const app = harness(true);
+    const visit = app.instance.onResume();
+    app.reads[0].resolve({});
+    app.refresh[0].resolve({ State: 'NeverRun', SettingsLocked: false, Categories: [] });
+    await visit;
+    const file = app.elements['.artworkFile'];
+    file.files = [new File(['test'], 'pack.zip', { type: 'application/zip' })];
+    file.handlers.change.call(file, { stopPropagation() {} });
+    const upload = app.elements['.artworkVerifyStart'].click();
+    await settle();
+    app.artwork.find(request => request.options.url.route === 'TuneIn/Artwork/Status').resolve({ State: 'uploading' });
+    app.artwork.find(request => request.options.url.route === 'TuneIn/Artwork/Upload').resolve({ Operation: 'ongoing' });
+    await settle();
+    const status = app.artwork.find(request => request.options.url.params && request.options.url.params.Operation === 'ongoing');
+    app.instance.onPause();
+    const revisit = app.instance.onResume();
+    app.reads[1].resolve({});
+    app.refresh[1].resolve({ State: 'NeverRun', SettingsLocked: false, Categories: [] });
+    await revisit;
+    status.resolve({ State: 'scanning' });
+    await settle();
+    assert.match(app.elements['.artworkUploadMessage'].textContent, /Scanning/);
+    [...app.timers.values()].find(timer => timer.delay === 1500).handler();
+    await settle();
+    const next = app.artwork.filter(request => request.options.url.params && request.options.url.params.Operation === 'ongoing').at(-1);
+    next.resolve({ State: 'awaiting confirmation', Result: {
+        Token: 'abc', Scope: 'locations', Name: 'Ongoing pack', ImageCount: 1, ScanStatus: 'Clean'
+    } });
+    await upload;
+    assert.equal(app.elements['.artworkConfirmDialog'].open, true);
+    app.instance.onPause();
+});
+
+test('leaving a pack confirmation keeps it available on return without approving it', async () => {
+    const app = harness(true);
+    await prepareArtworkUpload(app, 'Not scanned');
+    assert.equal(app.elements['.artworkConfirmDialog'].open, true);
+    app.instance.onPause();
+    assert.equal(app.elements['.artworkConfirmDialog'].open, false);
+    assert.equal(app.artwork.some(request => request.options.url.route === 'TuneIn/Artwork/Discard'), false);
+    const revisit = app.instance.onResume();
+    app.reads[1].resolve({});
+    app.refresh[1].resolve({ State: 'NeverRun', SettingsLocked: false, Categories: [] });
+    await revisit;
+    assert.equal(app.elements['.artworkConfirmDialog'].open, true);
+    assert.equal(app.elements['.artworkApproveUnscanned'].checked, false);
+    assert.equal(app.elements['.artworkInstall'].disabled, true);
+    app.instance.onPause();
+});
+
+test('a stale recovery response cannot revive a paused view', async () => {
+    const app = harness(true);
+    app.artworkRecovery.manual = true;
+    const visit = app.instance.onResume();
+    app.reads[0].resolve({});
+    app.refresh[0].resolve({ State: 'NeverRun', Categories: [] });
+    await visit;
+    app.instance.onPause();
+    app.artworkRecovery.requests[0].resolve({ State: 'validating', Operation: 'old' });
+    await settle();
+    assert.equal(app.artwork.some(request => request.options.url.params && request.options.url.params.Operation === 'old'), false);
+    assert.notEqual(app.elements['.artworkConfirmDialog'].open, true);
+});
+
+test('recovery waits for an upload to finish receiving before following its operation', async () => {
+    const app = harness(true);
+    app.artworkRecovery.manual = true;
+    const visit = app.instance.onResume();
+    app.reads[0].resolve({});
+    app.refresh[0].resolve({ State: 'NeverRun', SettingsLocked: false, Categories: [] });
+    await visit;
+    app.artworkRecovery.requests[0].resolve({ State: 'uploading' });
+    await settle();
+    assert.match(app.elements['.artworkUploadMessage'].textContent, /Uploading/);
+    app.timers.get(app.instance.artworkTimer).handler();
+    app.artworkRecovery.requests[1].resolve({ State: 'validating', Operation: 'received' });
+    await settle();
+    const status = app.artwork.find(request => request.options.url.params && request.options.url.params.Operation === 'received');
+    status.resolve({ State: 'awaiting confirmation', Result: {
+        Token: 'abc', Scope: 'locations', Name: 'Received pack', ImageCount: 1, ScanStatus: 'Clean'
+    } });
+    await settle();
+    await settle();
+    assert.equal(app.elements['.artworkConfirmDialog'].open, true);
+    assert.match(app.elements['.artworkConfirmText'].textContent, /Received pack/);
+    app.instance.onPause();
+});
+
+test('a recovery polling error is displayed and does not leave artwork controls busy', async () => {
+    const app = harness(true);
+    app.artworkRecovery.manual = true;
+    const visit = app.instance.onResume();
+    app.reads[0].resolve({});
+    app.refresh[0].resolve({ State: 'NeverRun', SettingsLocked: false, Categories: [] });
+    await visit;
+    app.artworkRecovery.requests[0].resolve({ State: 'validating', Operation: 'failed' });
+    await settle();
+    app.artwork.find(request => request.options.url.params && request.options.url.params.Operation === 'failed')
+        .reject(new Error('Status unavailable'));
+    await settle();
+    await settle();
+    assert.match(app.elements['.artworkUploadMessage'].textContent, /Status unavailable/);
+    assert.equal(app.instance.artworkBusy, false);
+    assert.equal(app.instance.artworkOperation, null);
+    assert.equal(app.elements['.artworkUpload'].disabled, false);
     app.instance.onPause();
 });
 

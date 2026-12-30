@@ -23,6 +23,7 @@ namespace MediaBrowser.Plugins.TuneIn
         internal static readonly string[] CategoryKeys = { "presets", "local", "music", "language", "location", "talk", "sports", "podcast" };
         private static readonly string[] SelectionCategories = { "local", "music", "language", "location" };
         private static readonly int[] ScheduleHours = { 6, 12, 24, 168, 720 };
+        private IReadOnlyDictionary<string, string> itemKeys;
         public PluginConfiguration Value { get; }
         public string Key { get; }
 
@@ -166,6 +167,15 @@ namespace MediaBrowser.Plugins.TuneIn
 
         public string LocalSource => Value.EnableLocalRadio ? ResolveLocalSource(Value) : null;
         public IEnumerable<string> Categories => CategoryKeys.Where(Enabled);
+        internal ConfigurationSnapshot WithItemKeys(IReadOnlyDictionary<string, string> keys)
+        {
+            itemKeys = keys?.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+            return this;
+        }
+
+        internal string ItemKey(string category) =>
+            itemKeys != null && itemKeys.TryGetValue(category, out var itemKey) ? itemKey : Key;
+
         internal string CategoryScopeKey(string category)
         {
             var scope = new PluginConfiguration
@@ -478,6 +488,10 @@ namespace MediaBrowser.Plugins.TuneIn
     {
         private readonly object gate = new object();
         private readonly Dictionary<string, SelectorResult> selectors = new Dictionary<string, SelectorResult>();
+        private Dictionary<string, string> categoryItemKeys;
+        private string itemKeysConfiguration;
+        private bool identityBlocked;
+        private bool identityStateUnavailable;
         private readonly Func<PluginConfiguration> configuration;
         private readonly Func<DirectoryRequest, CancellationToken, TuneInRefreshTimings, Task<XDocument>> fetch;
         private string key;
@@ -499,9 +513,60 @@ namespace MediaBrowser.Plugins.TuneIn
             var snapshot = new ConfigurationSnapshot(configuration());
             lock (gate)
             {
+                if (itemKeysConfiguration == snapshot.Key) snapshot.WithItemKeys(categoryItemKeys);
                 if (key != snapshot.Key) { selectors.Clear(); selectorCharacters = 0; key = snapshot.Key; }
             }
             return snapshot;
+        }
+
+        internal void SetItemKeys(string configurationKey, IReadOnlyDictionary<string, string> keys, bool blocked = false)
+        {
+            lock (gate)
+            {
+                itemKeysConfiguration = configurationKey;
+                categoryItemKeys = keys?.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+                identityBlocked = blocked;
+            }
+        }
+
+        internal void RestoreItemKeys(TuneInRefreshCheckpoint checkpoint)
+        {
+            var snapshot = Snapshot();
+            var blocked = checkpoint?.ConfigurationChangePending == true
+                && checkpoint.ConfigurationKey != snapshot.Key;
+            lock (gate)
+            {
+                SetItemKeys(checkpoint?.ConfigurationKey,
+                    checkpoint?.CategoryIdentities.ToDictionary(identity => identity.Category, identity => identity.Key, StringComparer.Ordinal),
+                    blocked);
+                identityStateUnavailable = false;
+            }
+        }
+
+        internal Exception LoadItemKeys(TuneInRefreshStore store)
+        {
+            try
+            {
+                RestoreItemKeys(store.Read());
+                return null;
+            }
+            catch (Exception error) when (error is IOException || error is UnauthorizedAccessException
+                || error is System.Security.SecurityException || error is InvalidOperationException || error is System.Xml.XmlException)
+            {
+                lock (gate)
+                {
+                    itemKeysConfiguration = null;
+                    categoryItemKeys = null;
+                    identityBlocked = true;
+                    identityStateUnavailable = true;
+                }
+                return error;
+            }
+        }
+
+        internal bool IdentityStateUnavailable
+        {
+            get { lock (gate) return identityStateUnavailable; }
         }
 
         public void CheckCurrent(ConfigurationSnapshot snapshot, CancellationToken token)
@@ -511,10 +576,13 @@ namespace MediaBrowser.Plugins.TuneIn
         }
 
         public string Register(ConfigurationSnapshot snapshot, NavigationEntry entry)
+            => Register(snapshot, entry, false);
+
+        private string Register(ConfigurationSnapshot snapshot, NavigationEntry entry, bool migrating)
         {
-            AssertSnapshot(snapshot);
+            AssertSnapshot(snapshot, migrating);
             if (!Allowed(snapshot, entry)) throw new InvalidOperationException("TuneIn item is outside its configured scope.");
-            var document = new XElement("entry", new XAttribute("key", snapshot.Key),
+            var document = new XElement("entry", new XAttribute("key", snapshot.ItemKey(entry.Category)),
                 new XElement("category", entry.Category), new XElement("selection", entry.SelectionId ?? ""),
                 new XElement("station", entry.StationId ?? ""), new XElement("name", entry.Name ?? ""),
                 new XElement("contentCategory", entry.ContentCategory ?? ""),
@@ -558,7 +626,7 @@ namespace MediaBrowser.Plugins.TuneIn
                 if (entry.Category != category)
                     throw new InvalidOperationException("Saved TuneIn item belongs to a different category.");
                 if (filterSelections && !Allowed(current, entry)) return null;
-                return Register(current, entry);
+                return Register(current, entry, true);
             };
         }
 
@@ -663,9 +731,10 @@ namespace MediaBrowser.Plugins.TuneIn
             { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = 4096 }))
             {
                 var document = XElement.Load(reader);
-                if ((string)document.Attribute("key") != snapshot.Key)
-                    throw new InvalidOperationException("TuneIn configuration changed. Return to the channel root.");
                 var entry = ReadEntry(document);
+                if (!ConfigurationSnapshot.CategoryKeys.Contains(entry.Category)
+                    || (string)document.Attribute("key") != snapshot.ItemKey(entry.Category))
+                    throw new InvalidOperationException("TuneIn configuration changed. Return to the channel root.");
                 if (!Allowed(snapshot, entry)) throw new InvalidOperationException("TuneIn item is disabled or outside its selection.");
                 return entry;
             }
@@ -696,10 +765,16 @@ namespace MediaBrowser.Plugins.TuneIn
             return entry;
         }
 
-        private void AssertSnapshot(ConfigurationSnapshot snapshot)
+        private void AssertSnapshot(ConfigurationSnapshot snapshot, bool migrating = false)
         {
             lock (gate)
+            {
+                if (identityStateUnavailable)
+                    throw new InvalidOperationException("TuneIn refresh state is unreadable. Preserve the state files and restore a matching backup before restarting Emby.");
+                if (identityBlocked && !migrating)
+                    throw new InvalidOperationException("TuneIn identity migration is incomplete. Restore the previous settings before browsing.");
                 if (key != snapshot.Key) throw new OperationCanceledException("TuneIn configuration changed.");
+            }
         }
 
         // A playing station survives a settings save only while the new settings still permit the same station.

@@ -49,6 +49,22 @@ define([], function () {
         'zh-hk': 'TuneIn 不支援所選的 Emby 顯示語言。控制面板以英文顯示。',
         'zh-tw': 'TuneIn 不支援所選的 Emby 顯示語言。控制面板以英文顯示。'
     };
+    var partialTranslationNotices = {
+        nl: 'Deze vertaling is onvolledig. Ontbrekende teksten worden in het Engels weergegeven.',
+        fr: 'Cette traduction est incomplète. Les textes manquants sont affichés en anglais.',
+        hi: 'यह अनुवाद अधूरा है। अनुपलब्ध पाठ अंग्रेज़ी में दिखाया जाता है।',
+        it: 'Questa traduzione è incompleta. I testi mancanti sono visualizzati in inglese.',
+        ko: '이 번역은 완성되지 않았습니다. 번역되지 않은 텍스트는 영어로 표시됩니다.',
+        'pt-pt': 'Esta tradução está incompleta. Os textos em falta são apresentados em inglês.',
+        ru: 'Этот перевод неполный. Отсутствующий текст отображается на английском языке.',
+        es: 'Esta traducción está incompleta. Los textos que faltan se muestran en inglés.',
+        sv: 'Översättningen är ofullständig. Text som saknas visas på engelska.',
+        tr: 'Bu çeviri eksiktir. Eksik metinler İngilizce gösterilir.',
+        'zh-cn': '此翻译尚未完成。缺少的文本以英语显示。',
+        'zh-hans': '此翻译尚未完成。缺少的文本以英语显示。',
+        'zh-tw': '此翻譯尚未完成。缺少的文字以英文顯示。',
+        'zh-hant': '此翻譯尚未完成。缺少的文字以英文顯示。'
+    };
 
     function normalizeLocale(value) {
         if (typeof value !== 'string') return null;
@@ -76,6 +92,12 @@ define([], function () {
     function missingTranslationNotice(locale, fallback) {
         var resolved = resolveLocale(locale, Object.keys(missingTranslationNotices));
         return resolved ? missingTranslationNotices[resolved] : fallback;
+    }
+
+    function partialTranslationNotice(locale) {
+        var resolved = resolveLocale(locale, Object.keys(partialTranslationNotices));
+        return resolved ? partialTranslationNotices[resolved] :
+            'This translation is incomplete. Missing text is shown in English.';
     }
 
     function placeholders(value) {
@@ -221,6 +243,7 @@ define([], function () {
     }
 
     return {
+        partialTranslationNotice: partialTranslationNotice,
         resolveLocale: resolveLocale,
         missingTranslationNotice: missingTranslationNotice,
         validateCatalog: validateCatalog,

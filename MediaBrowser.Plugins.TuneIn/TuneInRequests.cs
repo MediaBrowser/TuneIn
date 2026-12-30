@@ -6,6 +6,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Xml.Linq;
+using EmbyHttpException = MediaBrowser.Model.Net.HttpException;
 
 namespace MediaBrowser.Plugins.TuneIn
 {
@@ -18,6 +19,8 @@ namespace MediaBrowser.Plugins.TuneIn
 
     internal static class TuneInRequests
     {
+        internal static readonly TimeSpan CatalogResponseTimeout = TimeSpan.FromSeconds(90);
+        internal const int CatalogClientTimeoutMarginMs = 10000;
         private static readonly object Gate = new object();
         internal static readonly TuneInRequestPacer Pacer = new TuneInRequestPacer(
             catalogueLimit: () => Plugin.Instance?.Configuration?.MaximumSimultaneousCatalogRequests
@@ -28,21 +31,31 @@ namespace MediaBrowser.Plugins.TuneIn
         internal static TuneInDirectory Directory(IHttpClient client, IApplicationHost host)
         {
             lock (Gate)
-                return directory ?? (directory = new TuneInDirectory(() => Plugin.Instance.Configuration, async (request, token, timings) =>
+            {
+                if (directory != null) return directory;
+                var created = new TuneInDirectory(() => Plugin.Instance.Configuration, async (request, token, timings) =>
                 {
                     var outbound = request.Copy();
                     outbound.Parameters["partnerid"] = "uD1X52pA";
                     outbound.Parameters["formats"] = "mp3,aac";
                     outbound.Parameters["serial"] = host.SystemId;
-                    return await ReadCatalogAsync(Pacer, (operationToken) => client.SendAsync(new HttpRequestOptions
-                    {
-                        Url = outbound.Url, CancellationToken = operationToken, ThrowOnErrorResponse = false, BufferContent = false
-                    }, "GET"), Plugin.Instance.Configuration.ApiRequestIntervalSeconds, token,
-                        TimeSpan.FromSeconds(90), timings,
+                    return await ReadCatalogAsync(Pacer, (operationToken) => client.SendAsync(
+                        CreateCatalogRequest(outbound.Url, operationToken), "GET"),
+                        Plugin.Instance.Configuration.ApiRequestIntervalSeconds, token,
+                        CatalogResponseTimeout, timings,
                         timings != null && Plugin.Instance.Configuration.CaptureCatalogErrorResponse,
                         outbound.Parameters.Values, outbound.Url).ConfigureAwait(false);
-                }));
+                });
+                created.LoadItemKeys(new TuneInRefreshStore(Plugin.Instance.RefreshStatePath));
+                return directory = created;
+            }
         }
+
+        internal static HttpRequestOptions CreateCatalogRequest(string url, CancellationToken token) => new HttpRequestOptions
+        {
+            Url = url, CancellationToken = token, ThrowOnErrorResponse = false, BufferContent = false,
+            TimeoutMs = (int)CatalogResponseTimeout.TotalMilliseconds + CatalogClientTimeoutMarginMs
+        };
 
         internal static async Task<XDocument> ReadCatalogAsync(TuneInRequestPacer pacer,
             Func<CancellationToken, Task<HttpResponseInfo>> send, int interval, CancellationToken token,
@@ -108,10 +121,12 @@ namespace MediaBrowser.Plugins.TuneIn
                         return TuneInDirectory.ParseCatalogue(memory.ToArray());
                     }
                 }
-                catch (Exception error) when (deadline.IsCancellationRequested && !token.IsCancellationRequested
-                    && (error is OperationCanceledException || error is IOException || error is TimeoutException))
+                catch (Exception error) when (!token.IsCancellationRequested
+                    && (deadline.IsCancellationRequested
+                            && (error is OperationCanceledException || error is IOException || error is TimeoutException)
+                        || error is EmbyHttpException embyHttp && embyHttp.IsTimedOut))
                 {
-                    throw new TuneInCatalogTimeoutException();
+                    throw new TuneInCatalogTimeoutException(error is EmbyHttpException ? error : null);
                 }
                 finally
                 {
@@ -126,6 +141,7 @@ namespace MediaBrowser.Plugins.TuneIn
 
     internal sealed class TuneInCatalogTimeoutException : TimeoutException
     {
-        internal TuneInCatalogTimeoutException() : base("TuneIn catalog response deadline reached.") { }
+        internal TuneInCatalogTimeoutException(Exception inner = null)
+            : base("TuneIn catalog response deadline reached.", inner) { }
     }
 }

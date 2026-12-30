@@ -21,6 +21,7 @@ namespace MediaBrowser.Plugins.TuneIn
         public string State { get; set; }
         public int Bytes { get; set; }
         public bool PublicNavigationIncluded { get; set; }
+        public string Scope { get; set; }
     }
 
     public sealed class TuneInDiagnosticPreview : TuneInDiagnosticPackInfo
@@ -48,6 +49,9 @@ namespace MediaBrowser.Plugins.TuneIn
         public TuneInDiagnosticPackInfo[] Packs { get; set; }
         public string Repository { get; set; }
         public string ReportingError { get; set; }
+        public TuneInOperationRecording[] Recordings { get; set; }
+        public string RecordingError { get; set; }
+        public bool RecordingStorageUnavailable { get; set; }
         public int MaximumPacks { get; set; } = TuneInDiagnosticStore.MaximumPacks;
         public int RetentionDays { get; set; } = TuneInDiagnosticStore.RetentionDays;
         public int MaximumPackBytes { get; set; } = TuneInDiagnosticStore.MaximumPackBytes;
@@ -308,7 +312,9 @@ namespace MediaBrowser.Plugins.TuneIn
         private static TuneInDiagnosticPackInfo Info(TuneInDiagnosticPack pack, byte[] bytes) => new TuneInDiagnosticPackInfo
         {
             Id = pack.Id, Revision = TuneInDiagnosticFormat.Revision(bytes), CapturedUtc = pack.CapturedUtc,
-            Category = pack.Refresh.Category, State = pack.Refresh.State, Bytes = bytes.Length,
+            Category = pack.SchemaVersion == 1 ? pack.Refresh.Category : pack.Operation.Scope,
+            State = pack.SchemaVersion == 1 ? pack.Refresh.State : pack.Operation.State,
+            Bytes = bytes.Length, Scope = pack.SchemaVersion == 1 ? "catalog" : pack.Operation.Scope,
             PublicNavigationIncluded = pack.PublicNavigationIncluded
         };
 
@@ -318,7 +324,7 @@ namespace MediaBrowser.Plugins.TuneIn
             return new TuneInDiagnosticPreview
             {
                 Id = info.Id, Revision = info.Revision, CapturedUtc = info.CapturedUtc, Category = info.Category,
-                State = info.State, Bytes = info.Bytes, PublicNavigationIncluded = info.PublicNavigationIncluded,
+                State = info.State, Bytes = info.Bytes, Scope = info.Scope, PublicNavigationIncluded = info.PublicNavigationIncluded,
                 PreviewText = Encoding.UTF8.GetString(bytes), FileName = "TuneIn-diagnostics-" + info.Id + ".json"
             };
         }
@@ -327,8 +333,26 @@ namespace MediaBrowser.Plugins.TuneIn
         {
             if (pack == null) throw new InvalidDataException("Invalid diagnostic pack.");
             ValidateId(pack.Id);
+            if (pack.SchemaVersion == 2)
+            {
+                var operation = pack.Operation;
+                if (pack.CapturedUtc == default || !Version.TryParse(pack.PluginVersion, out _)
+                    || pack.EmbyVersion != null && !Version.TryParse(pack.EmbyVersion, out _)
+                    || pack.Refresh != null || pack.Settings != null || pack.Counts != null || pack.Reasons != null
+                    || pack.Examples != null || pack.PublicNavigationIncluded || pack.OmittedExamples != 0
+                    || pack.OmittedNavigationFields != 0 || pack.Truncated || operation == null
+                    || !TuneInOperationDiagnostics.ValidScope(operation.Scope)
+                    || operation.StartedUtc.Kind != DateTimeKind.Utc || operation.StartedUtc == default
+                    || operation.StartedUtc > pack.CapturedUtc.AddMinutes(5)
+                    || !new[] { "stopped", "interrupted", "limit" }.Contains(operation.State)
+                    || operation.Events == null || operation.Events.Length > TuneInOperationDiagnostics.MaximumEvents
+                    || operation.Events.Any(item => item == null || !TuneInOperationDiagnostics.ValidEvent(
+                        operation.Scope, item.Stage, item.Outcome, item.ElapsedMilliseconds, item.ItemCount)))
+                    throw new InvalidDataException("Invalid operation diagnostic pack.");
+                return;
+            }
             var run = pack.Refresh;
-            if (pack.SchemaVersion != 1 || pack.CapturedUtc == default || !Version.TryParse(pack.PluginVersion, out _)
+            if (pack.SchemaVersion != 1 || pack.Operation != null || pack.CapturedUtc == default || !Version.TryParse(pack.PluginVersion, out _)
                 || pack.EmbyVersion != null && !Version.TryParse(pack.EmbyVersion, out _)
                 || run == null || !Guid.TryParseExact(run.RunId, "N", out _)
                 || run.Category != TuneInDiagnosticFormat.Category(run.Category)

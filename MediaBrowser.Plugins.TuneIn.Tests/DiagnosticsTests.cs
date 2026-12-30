@@ -159,6 +159,51 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
         }
 
         [Fact]
+        public void LegacyPackRejectsOperationPayload()
+        {
+            var pack = Pack();
+            pack.Operation = new TuneInOperationRecording
+            {
+                Scope = "private-value", Events = Array.Empty<TuneInOperationEvent>()
+            };
+            Assert.Throws<InvalidDataException>(() => Store.Save(pack));
+        }
+
+        [Fact]
+        public async Task OperationRecordingEndpointsRequireAdminAndCaptureStoppedRecordings()
+        {
+            using var refresh = EmptyRefresh();
+            var recordings = new TuneInOperationDiagnostics(Path.Combine(root, "recordings"), () => now);
+            Store.List();
+            var service = new TuneInDiagnosticsService(refresh, Store, () => "owner/repo", "4.10.2.0",
+                clock: () => now, operations: recordings) { Request = Mock.Of<IRequest>() };
+            Assert.Equal("Admin", typeof(ChangeTuneInDiagnosticRecording).GetCustomAttribute<AuthenticatedAttribute>().Roles);
+            Assert.Equal("Admin", typeof(CaptureTuneInOperationDiagnostics).GetCustomAttribute<AuthenticatedAttribute>().Roles);
+            Assert.Equal("Admin", typeof(RecordTuneInDashboardDiagnostic).GetCustomAttribute<AuthenticatedAttribute>().Roles);
+            var anonymous = new TuneInDiagnosticsService(refresh, Store, () => null, "4.10.2.0", operations: recordings);
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => anonymous.Post(new ChangeTuneInDiagnosticRecording()));
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => anonymous.Post(new CaptureTuneInOperationDiagnostics()));
+            Assert.Throws<UnauthorizedAccessException>(() => anonymous.Post(new RecordTuneInDashboardDiagnostic()));
+            await service.Post(new ChangeTuneInDiagnosticRecording { Scope = "dashboard", Action = "start" });
+            Assert.Throws<ArgumentException>(() => service.Post(new RecordTuneInDashboardDiagnostic
+                { Stage = "private-user-input", Outcome = "failed", ElapsedMilliseconds = 1 }));
+            service.Post(new RecordTuneInDashboardDiagnostic { Stage = "settings_save", Outcome = "completed", ElapsedMilliseconds = 7 });
+            await service.Post(new ChangeTuneInDiagnosticRecording { Scope = "dashboard", Action = "stop" });
+            var dashboard = Assert.IsType<TuneInDiagnosticPreview>(await service.Post(new CaptureTuneInOperationDiagnostics { Scope = "dashboard" }));
+            Assert.Contains("\"Stage\": \"settings_save\"", dashboard.PreviewText);
+            Assert.DoesNotContain("private-user-input", dashboard.PreviewText);
+            await service.Post(new ChangeTuneInDiagnosticRecording { Scope = "artwork", Action = "start" });
+            recordings.EnqueueEvent("artwork", "validation", "completed", 42);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => service.Post(new CaptureTuneInOperationDiagnostics { Scope = "artwork" }));
+            await service.Post(new ChangeTuneInDiagnosticRecording { Scope = "artwork", Action = "stop" });
+            var preview = Assert.IsType<TuneInDiagnosticPreview>(await service.Post(new CaptureTuneInOperationDiagnostics { Scope = "artwork" }));
+            Assert.Equal("artwork", preview.Scope);
+            Assert.Contains("\"Stage\": \"validation\"", preview.PreviewText);
+            Assert.DoesNotContain("refresh", preview.DraftTitle);
+            Assert.Equal(preview.Revision, Store.Read(preview.Id).Revision);
+        }
+
+        [Fact]
         public void CaptureIsBoundedDeduplicatedAndDoesNotMutateTheRunningCollector()
         {
             var collector = Collector();

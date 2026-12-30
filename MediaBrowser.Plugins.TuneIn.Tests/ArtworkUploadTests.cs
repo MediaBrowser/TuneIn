@@ -755,6 +755,8 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                 Assert.True(validating.Wait(TimeSpan.FromSeconds(5)));
                 request.Cancel();
                 Assert.Equal("validating", coordinator.Status(started.Operation).State);
+                Assert.Null(coordinator.Status().Operation);
+                Assert.Equal(started.Operation, coordinator.Status(recover: true).Operation);
                 Assert.Throws<InvalidOperationException>(() => coordinator.Status("wrong-operation"));
                 using var competing = CreateArchive();
                 await Assert.ThrowsAsync<InvalidOperationException>(() => coordinator.Start(competing, CancellationToken.None));
@@ -762,10 +764,13 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                 release.Set();
                 Assert.True(SpinWait.SpinUntil(() => coordinator.Status(started.Operation).Result != null, TimeSpan.FromSeconds(5)));
                 var pending = coordinator.Status(started.Operation).Result;
+                Assert.Equal(started.Operation, coordinator.Status(recover: true).Operation);
+                Assert.Null(coordinator.Status(recover: true).Result);
                 Assert.Equal("Not scanned", pending.ScanStatus);
                 await Assert.ThrowsAsync<InvalidOperationException>(() => coordinator.Install(pending.Token, false, CancellationToken.None));
                 await coordinator.Discard(pending.Token, CancellationToken.None);
                 Assert.Throws<InvalidOperationException>(() => coordinator.Status(started.Operation));
+                Assert.Null(coordinator.Status(recover: true).Operation);
                 Assert.Empty(Directory.GetDirectories(root, ".tunein-upload-*"));
             }
             finally { release.Set(); Directory.Delete(root, true); }
@@ -791,6 +796,8 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                 var status = coordinator.Status(started.Operation);
                 Assert.Contains("Scanner failed", status.Message);
                 Assert.Null(status.Result);
+                Assert.Null(coordinator.Status(recover: true).Operation);
+                Assert.Contains("Scanner failed", coordinator.Status(recover: true).Message);
                 Assert.Equal("old", File.ReadAllText(Path.Combine(previous, "talk.jpg")));
             }
             finally { Directory.Delete(root, true); }

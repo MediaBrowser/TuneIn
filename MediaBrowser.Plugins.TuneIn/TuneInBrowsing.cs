@@ -278,6 +278,8 @@ namespace MediaBrowser.Plugins.TuneIn
                     if ((entry.Category == "music" || entry.Category == "language") && id != null
                         && !ConfigurationSnapshot.ValidId(id, "music")) continue;
                     if (EscapesSelection(snapshot, entry, id)) continue;
+                    if (name.Length == 0 && next.Parameters.GetValueOrDefault("filter") == "s:~#")
+                        name = "#";
                     items.Add(Folder(snapshot, new NavigationEntry
                     {
                         Category = entry.Category, SelectionId = entry.SelectionId, ContentCategory = contentCategory,

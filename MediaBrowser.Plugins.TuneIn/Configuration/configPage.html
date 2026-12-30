@@ -1386,10 +1386,10 @@
                         <div class="tuneInFieldHeading">
                         <label for="tuneInMaxStationCount" data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.2c864c7354baac2430b6&quot;]]">Max Station Count:</label>
                         <details class="tuneInHelp"><summary aria-label="Help: Max Station Count" data-tunein-l10n="[[&quot;attr&quot;,&quot;aria-label&quot;,&quot;ui.087e8e2525dce447deda&quot;]]">?</summary>
-                            <div class="fieldDescription" id="tuneInMaxStationCountHint" data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.1a8e12931dced9a1de6d&quot;]]">Per top-level category: 5 to 10000 unique TuneIn stations (default: 1000). All Music genres share one counter; repeated placements count once. Leave blank for unlimited. This limits new discovery, not retained station totals.</div>
+                            <div class="fieldDescription" id="tuneInMaxStationCountHint" data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.1a8e12931dced9a1de6d&quot;]]">Per top-level category: 5 to 100000 unique TuneIn stations (default: 1000). All Music genres share one counter; repeated placements count once. Leave blank for unlimited. This limits new discovery, not retained station totals.</div>
                         </details>
                         </div>
-                        <input id="tuneInMaxStationCount" type="number" class="maxStationCount" min="5" max="10000" step="1" placeholder="Unlimited" aria-describedby="tuneInMaxStationCountHint" disabled  data-tunein-l10n="[[&quot;attr&quot;,&quot;placeholder&quot;,&quot;ui.11dde17d6c3e2098e138&quot;]]"/>
+                        <input id="tuneInMaxStationCount" type="number" class="maxStationCount" min="5" max="100000" step="1" placeholder="Unlimited" aria-describedby="tuneInMaxStationCountHint" disabled  data-tunein-l10n="[[&quot;attr&quot;,&quot;placeholder&quot;,&quot;ui.11dde17d6c3e2098e138&quot;]]"/>
                     </div>
                     <div class="selectContainer tuneInInlineSelectRow">
                         <div class="tuneInFieldHeading">
@@ -1475,7 +1475,7 @@
                             <h2 id="tuneInArtworkGuideTitle" data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.4791fc7e2600ed90267a&quot;]]">Artwork Guidance</h2>
                             <p data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.fc789beca6684db8ea70&quot;],[&quot;text&quot;,2,&quot;ui.2309513ece8cf2e023d7&quot;]]">Obtain or create a compatible scope ZIP. The separate <a is="emby-linkbutton" class="button-link" href="https://github.com/oconnoradv/EmbyTuneInArt" target="_blank" rel="noopener noreferrer" data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.70a52a33f8615b547284&quot;]]">EmbyTuneInArt</a> project is GPL-3.0 licensed; review its terms and the rights for any artwork separately.</p>
                             <p data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.4a80bb4bdef243724a7f&quot;],[&quot;text&quot;,2,&quot;ui.c0a1c0bac9fd0d95902e&quot;]]">Unlock settings, choose <strong data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.d548f1912deaa3e143d7&quot;]]">Upload Artwork Pack</strong> and select a compatible ZIP. The server validates and, when available, scans it. Review the result before confirming: installation replaces the entire artwork scope. If no scanner is available, explicit approval is required; scanner errors or threats block installation. Validation and scanning cannot guarantee malware-free images.</p>
-                            <p data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.9236eb1c4e96a1606703&quot;]]">After installation, choose Refresh now or Later. Genre artwork affects Music and Language; other packs affect their corresponding enabled categories. Refreshes may be blocked by active work or readiness.</p>
+                            <p data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.9236eb1c4e96a1606703&quot;]]">After installation, choose Apply artwork now or Later. Applying updates artwork on existing folders in the affected enabled categories. It does not discover TuneIn listings or import/refresh channel content.</p>
                             <p data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.7716ae728a009b4667f8&quot;]]">For manual installation, compatibility requirements and troubleshooting, see the plugin's artwork documentation.</p>
                             <button is="emby-button" type="button" class="raised button-submit tuneInArtworkGuideClose" data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.7674c256e3d726746b4e&quot;]]">Close guide</button>
                         </dialog>
@@ -1609,6 +1609,14 @@
                             <input id="tuneInImportDeadline" type="number" class="importDeadlineHours" min="1" max="100" step="1" aria-describedby="tuneInImportDeadlineHint" required disabled />
                         </div>
                         <div class="tuneInFieldHeading"><label class="emby-checkbox-label">
+                            <input type="checkbox" is="emby-checkbox" class="enableOverlappedCategoryDiscovery" aria-describedby="tuneInOverlapDiscoveryHint" disabled />
+                            <span data-tunein-l10n="[[&quot;text&quot;,0,&quot;overlap.label&quot;]]">Overlap next-category discovery and import</span>
+                        </label>
+                        <details class="tuneInHelp"><summary aria-label="Help: overlapping discovery" data-tunein-l10n="[[&quot;attr&quot;,&quot;aria-label&quot;,&quot;overlap.help&quot;]]">?</summary>
+                            <p id="tuneInOverlapDiscoveryHint" class="fieldDescription" data-tunein-l10n="[[&quot;text&quot;,0,&quot;overlap.hint&quot;]]">Experimental and off by default. With a complete baseline and no outstanding recovery, discover the next category while the current category imports. Imports remain serialized. Overlap is skipped during discovery imports and falls back to serial discovery if its additional memory budget is exceeded.</p>
+                        </details>
+                        </div>
+                        <div class="tuneInFieldHeading"><label class="emby-checkbox-label">
                             <input type="checkbox" is="emby-checkbox" class="enableDiscoveryProgressiveImport" aria-describedby="tuneInDiscoveryImportWarning tuneInDiscoveryImportHint" disabled />
                             <span data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.73a09e744fd50350c71a&quot;]]">Import during category discovery</span>
                         </label>
@@ -1734,6 +1742,8 @@
                         <dl>
                             <dt data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.71a2d23938dc7453b3ea&quot;]]">Import deadline</dt>
                             <dd data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.09b6faa7e6f3b3e4be57&quot;]]">Sets how long each transfer of discovered entries into Emby may take, including preparation and checks. The default is 24 hours. <strong class="tuneInImportDeadlineWarning" data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.5db46dc87bcd5451aed6&quot;]]">If it expires, the refresh stops; a manual retry starts the transfer from the beginning.</strong></dd>
+                            <dt data-tunein-l10n="[[&quot;text&quot;,0,&quot;overlap.label&quot;]]">Overlap next-category discovery and import</dt>
+                            <dd data-tunein-l10n="[[&quot;text&quot;,0,&quot;overlap.guide&quot;]]">Experimental and off by default. It applies only during Refresh all, after a complete earlier refresh, when no recovery is outstanding, discovery-time imports are off, and the current category needs importing and did not reach a limit. Otherwise categories are processed one at a time. Imports never run at the same time.</dd>
                             <dt data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.73a09e744fd50350c71a&quot;]]">Import during category discovery</dt>
                             <dd data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.69aecf1ce004e504d985&quot;]]">Off by default. This experimental option can make stations appear before the search finishes, but extra transfers can slow the refresh. Early imports require “Import Valid Results when catalog entries are skipped” and the current safety acknowledgement. If that setting is off, the notice offers to enable both; accepting also allows ordinary refreshes to import valid results when entries are skipped. Skipped entries can include whole branches and results remain Partial. Save settings to apply the choice. If you later turn Import Valid Results off, early imports stop, but the acknowledged experimental bridge remains enabled until you turn off discovery imports. A traversal guard only counts staged folders reached through an already-served parent and declines out-of-order reads to the normal browsing path. This reduces false completion but is not reliable request identity: unrelated parent-first reads can still be counted, while legitimate out-of-order reads can fail verification. TuneIn items and references such as playlists, favorites and history may be affected. Database and server compatibility are unverified.
                                 <p class="tuneInDiscoveryBackupWarning"><strong data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.d75a26df2616019cddd2&quot;]]">Back up Emby, including library metadata and TuneIn configuration, before testing.</strong></p>
@@ -1748,6 +1758,17 @@
                             <dd data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.761b4e1c9a10d99af52b&quot;]]">Also requires this much time to pass after the preceding transfer. Default: 45 seconds. Increasing it reduces repeated work.</dd>
                             <dt data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.31c8112831af06ce15f3&quot;]]">Maximum discovery-time passes per category</dt>
                             <dd data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.cdf033db7abcb28811f2&quot;]]">Limits the number of early transfers for each main category. Default: 100. The normal final transfer is separate.</dd>
+                        </dl>
+                        <h3 data-tunein-l10n="[[&quot;text&quot;,0,&quot;changes.title&quot;]]">Changes, cancellation and recovery</h3>
+                        <dl>
+                            <dt data-tunein-l10n="[[&quot;text&quot;,0,&quot;changes.selections.label&quot;]]">Changing topics or filters</dt>
+                            <dd data-tunein-l10n="[[&quot;text&quot;,0,&quot;changes.selections.text&quot;]]">Items in a changed category get new IDs, so return to the TuneIn channel root after saving. The next refresh imports the changed category. Unchanged categories keep their saved results.</dd>
+                            <dt data-tunein-l10n="[[&quot;text&quot;,0,&quot;changes.names.label&quot;]]">Your station names and locks</dt>
+                            <dd data-tunein-l10n="[[&quot;text&quot;,0,&quot;changes.names.text&quot;]]">A name or lock applies only to the folder where you set it. Conflicting edits to the same stored item stop the refresh instead of choosing one. Folders that TuneIn does not distinguish are kept separately so no edit is lost.</dd>
+                            <dt data-tunein-l10n="[[&quot;text&quot;,0,&quot;changes.cancel.label&quot;]]">Cancelling a search</dt>
+                            <dd data-tunein-l10n="[[&quot;text&quot;,0,&quot;changes.cancel.text&quot;]]">Cancel stops after active work finishes. With unchanged selections, the search can resume later. If nothing was imported and you save different selections, the unfinished search record is set aside, not deleted.</dd>
+                            <dt data-tunein-l10n="[[&quot;text&quot;,0,&quot;changes.recovery.label&quot;]]">Interrupted imports</dt>
+                            <dd data-tunein-l10n="[[&quot;text&quot;,0,&quot;changes.recovery.text&quot;]]">If an import is interrupted or fails verification, TuneIn keeps a recovery record until the affected category is refreshed successfully. Some actions may be blocked or need your choice. Do not delete TuneIn state files by hand.</dd>
                         </dl>
                         <h3 data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.831b57cf0d44d0b388ae&quot;]]">Playback &amp; diagnostics</h3>
                         <dl>
@@ -1785,9 +1806,9 @@
                     <button is="emby-button" type="button" class="raised button-submit emby-button artworkDiscard" data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.19766ed6ccb2f4a32778&quot;]]">Cancel</button>
                 </dialog>
                 <dialog class="tuneInRecoveryDialog artworkRefreshDialog" aria-labelledby="artworkRefreshTitle">
-                    <h3 id="artworkRefreshTitle" data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.8987d604a4c9a5548f9b&quot;]]">Pack installed successfully. Refresh the affected categories now?</h3>
+                    <h3 id="artworkRefreshTitle" data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.8987d604a4c9a5548f9b&quot;]]">Pack installed successfully. Apply artwork to existing library folders now?</h3>
                     <p class="artworkRefreshText"></p>
-                    <button is="emby-button" type="button" class="raised button-submit emby-button artworkRefreshNow" data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.1486770684670d952244&quot;]]">Refresh now</button>
+                    <button is="emby-button" type="button" class="raised button-submit emby-button artworkRefreshNow" data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.1486770684670d952244&quot;]]">Apply artwork now</button>
                     <button is="emby-button" type="button" class="raised button-submit emby-button artworkRefreshLater" data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.73b6e48a1b552d112502&quot;]]">Later</button>
                 </dialog>
                 <p class="tuneInPluginVersion" hidden></p>
@@ -1837,6 +1858,7 @@
             <section class="tuneInLibraryRefresh" aria-labelledby="tuneInLibraryRefreshTitle">
                 <h3 class="libraryRefreshTitle" id="tuneInLibraryRefreshTitle" data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.6ddc588f8dd1b5d725b5&quot;]]">Category Refresh</h3>
                 <p class="refreshCategoryNote tuneInDynamicNotice" role="status"></p>
+                <details class="recoveryPreview" hidden><summary class="recoveryPreviewSummary"></summary><ul class="recoveryPreviewList"></ul></details>
                 <ul class="tuneInRefreshCategories" aria-label="Category refresh status" data-tunein-l10n="[[&quot;attr&quot;,&quot;aria-label&quot;,&quot;ui.61889709199622ffeeb8&quot;]]"></ul>
                 <p class="scheduleChanges tuneInDynamicNotice" role="status" aria-live="polite" hidden data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.df2a86bdbd69e7df3575&quot;]]">Unsaved schedule changes.</p>
                 <p class="scheduleCheckStatus tuneInDynamicNotice" role="status" aria-live="polite" hidden></p>
@@ -1870,19 +1892,34 @@
                 <summary data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.5caf5d09b20ef80a5538&quot;]]">TuneIn plugin support (GitHub)</summary>
                 <p data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.2365bfe41f4aa832581c&quot;]]">Create a diagnostic pack to help troubleshoot the TuneIn plugin. Review it before sharing; <strong data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.a34646650b27dbfeb523&quot;]]">nothing is uploaded automatically.</strong></p>
                 <div class="selectContainer tuneInInlineSelectRow">
-                    <div class="tuneInFieldHeading"><label for="diagnosticsScope" data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.caff3a5184587fff96d5&quot;]]">Diagnostic pack scope</label><details class="tuneInHelp"><summary aria-label="Help: diagnostic pack scope" data-tunein-l10n="[[&quot;attr&quot;,&quot;aria-label&quot;,&quot;ui.02d2edc0fc5418226e2e&quot;]]">?</summary><div id="diagnosticsScopeHint" data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.6c1cbdf9bc435c8bdf3c&quot;]]">Discovery, catalog refresh and imports only; playback, artwork and dashboard diagnostics are not included. Capture does not restart or stop a refresh or change settings. The private refresh log above remains separate.</div></details></div>
+                    <div class="tuneInFieldHeading"><label for="diagnosticsScope" data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.caff3a5184587fff96d5&quot;]]">Diagnostic pack scope</label><details class="tuneInHelp"><summary aria-label="Help: diagnostic pack scope" data-tunein-l10n="[[&quot;attr&quot;,&quot;aria-label&quot;,&quot;ui.02d2edc0fc5418226e2e&quot;]]">?</summary><div id="diagnosticsScopeHint" data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.6c1cbdf9bc435c8bdf3c&quot;]]">Choose the part of TuneIn you want to troubleshoot. Catalog diagnostics capture the latest refresh; other scopes require a recording first.</div></details></div>
                     <div class="tuneInInlineSelect">
                         <select is="emby-select" id="diagnosticsScope" aria-describedby="diagnosticsScopeHint">
                             <option value="catalog" selected data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.4cb9bcf1082fa9aaad52&quot;]]">Discovery, refresh and imports</option>
+                            <option value="artwork" data-tunein-l10n="[[&quot;text&quot;,0,&quot;diagnostics.artwork&quot;]]">Artwork</option>
+                            <option value="playback" data-tunein-l10n="[[&quot;text&quot;,0,&quot;diagnostics.playback&quot;]]">Playback</option>
+                            <option value="dashboard" data-tunein-l10n="[[&quot;text&quot;,0,&quot;diagnostics.dashboard&quot;]]">Dashboard</option>
                         </select>
+                    </div>
+                    <div class="diagnosticsRecording" hidden>
+                        <p class="diagnosticsRecordingHelp"></p>
+                        <p data-tunein-l10n="[[&quot;text&quot;,0,&quot;diagnostics.recordingGuide&quot;]]">Start recording, repeat the problem, then stop and capture a pack. Recording stops after 30 minutes or 100 events. A server crash may interrupt it and lose recent events.</p>
+                        <p data-tunein-l10n="[[&quot;text&quot;,0,&quot;diagnostics.recordingRetention&quot;]]">Recordings are stored privately for up to 24 hours and cleaned up on the next diagnostics operation. Starting again replaces the previous recording for that scope.</p>
+                        <div class="tuneInRefreshActions">
+                            <button is="emby-button" type="button" class="raised button-submit diagnosticsStart" disabled data-tunein-l10n="[[&quot;text&quot;,0,&quot;diagnostics.start&quot;]]">Start recording</button>
+                            <button is="emby-button" type="button" class="raised button-submit diagnosticsStop" disabled data-tunein-l10n="[[&quot;text&quot;,0,&quot;diagnostics.stop&quot;]]">Stop recording</button>
+                            <button is="emby-button" type="button" class="raised button-submit diagnosticsDeleteRecording" disabled data-tunein-l10n="[[&quot;text&quot;,0,&quot;diagnostics.deleteRecording&quot;]]">Delete recording</button>
+                            <button is="emby-button" type="button" class="raised button-submit diagnosticsDeleteAllRecordings" disabled data-tunein-l10n="[[&quot;text&quot;,0,&quot;diagnostics.deleteAllRecordings&quot;]]">Delete all recordings</button>
+                        </div>
+                        <p class="diagnosticsRecordingStatus" role="status"></p>
                     </div>
                 </div>
                 <p data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.6d2ad5fe3b31dce74ce7&quot;]]">Public catalog IDs can reveal regions or interests; redaction cannot guarantee anonymity. This reporting flow is for the Emby TuneIn plugin, not official TuneIn support.</p>
                 <div>
-                    <div class="diagnosticsHeading"><h3 data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.3b6bd29f8f75f47101c7&quot;]]">1. Capture locally</h3><details class="tuneInHelp"><summary aria-label="Help: diagnostic pack contents" data-tunein-l10n="[[&quot;attr&quot;,&quot;aria-label&quot;,&quot;ui.ea158623715c47322439&quot;]]">?</summary><div data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.1a97a5f7f032366a48e2&quot;]]">Includes versions, run times and result codes, allowlisted settings, aggregate counts and bounded rejection examples. It excludes full configuration, raw exceptions, complete provider responses and the private server log. Only the latest available refresh can be captured. Active runs are point-in-time snapshots; saved packs survive subsequent refreshes and server restarts.</div></details></div>
+                    <div class="diagnosticsHeading"><h3 data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.3b6bd29f8f75f47101c7&quot;]]">1. Capture locally</h3><details class="tuneInHelp"><summary aria-label="Help: diagnostic pack contents" data-tunein-l10n="[[&quot;attr&quot;,&quot;aria-label&quot;,&quot;ui.ea158623715c47322439&quot;]]">?</summary><div data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.1a97a5f7f032366a48e2&quot;]]">Packs contain versions and time information plus allowlisted details for the selected scope. Catalog packs capture the latest refresh; other packs use a stopped or interrupted recording. Full configuration, raw errors, complete provider responses and private server logs are excluded. Saved packs survive server restarts.</div></details></div>
                     <p data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.c874ef9e53b35a7ba031&quot;]]">Capture a diagnostic pack on this server.</p>
                     <p class="diagnosticsLatest" role="status" data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.5db02cec7176b3022cf2&quot;]]">Reading latest refresh...</p>
-                    <label class="emby-checkbox-label"><input is="emby-checkbox" type="checkbox" class="diagnosticsPublic" aria-describedby="diagnosticsPublicHint" /> <span data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.e38f7ea24ebe3a4f251c&quot;]]">Include public TuneIn navigation IDs and supported filter/pagination values</span></label>
+                    <label class="emby-checkbox-label diagnosticsPublicLabel"><input is="emby-checkbox" type="checkbox" class="diagnosticsPublic" aria-describedby="diagnosticsPublicHint" /> <span data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.e38f7ea24ebe3a4f251c&quot;]]">Include public TuneIn navigation IDs and supported filter/pagination values</span></label>
                     <p id="diagnosticsPublicHint" class="fieldDescription tuneInPrivacyWarning" data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.bcf6ff6a99fa86255e56&quot;]]">Off by default. These details may reveal regions or interests. Credentials, coordinates, favorites, stream URLs, private labels and local paths are never intentionally included.</p>
                     <div class="tuneInRefreshActions">
                         <button is="emby-button" type="button" class="raised button-submit diagnosticsCapture" disabled data-tunein-l10n="[[&quot;text&quot;,0,&quot;ui.4cac9fd73fa5a8e9e9e2&quot;]]">Capture redacted pack</button>

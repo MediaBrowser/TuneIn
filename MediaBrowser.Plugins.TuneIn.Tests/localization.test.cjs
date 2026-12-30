@@ -134,6 +134,100 @@ test('bundled translations match current English message placeholders', () => {
     assert.equal(japanese.strings['localization.refreshTitle'], '\u7ffb\u8a33\u306e\u66f4\u65b0');
 });
 
+test('non-English draft catalogs disclose review status without changing English or German', () => {
+    const dir = path.join(__dirname, '..', 'MediaBrowser.Plugins.TuneIn', 'Localization');
+    const english = JSON.parse(fs.readFileSync(path.join(dir, 'en.json'), 'utf8'));
+    const german = JSON.parse(fs.readFileSync(path.join(dir, 'de.json'), 'utf8'));
+    const locales = fs.readdirSync(dir).filter(name => name.endsWith('.json')
+        && !['en.json', 'de.json'].includes(name)).map(name => name.slice(0, -5)).sort();
+    assert.equal(locales.length, 15);
+    assert.equal(english.strings['localization.missingTranslation'],
+        'Your selected Emby display language is not available in TuneIn. The control panel is shown in English.');
+    assert.equal(german.strings['localization.missingTranslation'],
+        'Die gewählte Emby-Anzeigesprache ist in TuneIn nicht verfügbar. Das Bedienfeld wird auf Englisch angezeigt.');
+    for (const locale of locales) {
+        const catalog = JSON.parse(fs.readFileSync(path.join(dir, locale + '.json'), 'utf8'));
+        const missingKeys = Object.keys(english.strings)
+            .filter(key => !Object.prototype.hasOwnProperty.call(catalog.strings, key));
+        assert.deepEqual(missingKeys, [], locale);
+        assert.doesNotThrow(() => localization.validateCatalog(english.strings, catalog.strings), locale);
+        const notice = catalog.strings['localization.missingTranslation'];
+        assert.ok(notice && notice.length > 0, locale);
+        assert.notEqual(notice, english.strings['localization.missingTranslation'], locale);
+    }
+});
+
+test('new draft catalogs have documented coverage, valid placeholders and English fallback', () => {
+    const dir = path.join(__dirname, '..', 'MediaBrowser.Plugins.TuneIn', 'Localization');
+    const english = JSON.parse(fs.readFileSync(path.join(dir, 'en.json'), 'utf8')).strings;
+    for (const locale of ['nl', 'fr', 'hi', 'it', 'ko', 'pt-pt', 'ru', 'es', 'sv', 'tr',
+        'zh-cn', 'zh-hans', 'zh-tw', 'zh-hant']) {
+        const catalog = JSON.parse(fs.readFileSync(path.join(dir, locale + '.json'), 'utf8'));
+        assert.equal(catalog.locale, locale);
+        assert.equal(catalog.schemaVersion, 1);
+        const translatedEnglishKeys = Object.keys(catalog.strings).filter(key => Object.hasOwn(english, key)).length;
+        assert.equal(translatedEnglishKeys, Object.keys(english).length, locale);
+        for (const category of ['My Favorites', 'Local Radio', 'Music', 'By Language',
+            'By Location', 'Talk', 'Sports', 'Podcasts', 'All categories'])
+            assert.ok(Object.hasOwn(catalog.strings, 'categoryLabels.' + category), `${locale}: ${category}`);
+        localization.validateCatalog(english, catalog.strings);
+        assert.ok(Object.values(catalog.strings).every(value => !value.includes('\uFFFD')), locale);
+        assert.ok(catalog.strings['inline.2ca9747cb440aadf0513'].endsWith(' '), locale);
+        assert.ok(catalog.strings['inline.9f07d4547f94d93c3336']
+            .includes(catalog.strings['ui.4764231b3d54b1dfcd42']), locale);
+        for (const key of ['ui.66d016d8b801f34397d2', 'ui.206a6a7f645d911ac2b1', 'ui.69aecf1ce004e504d985'])
+            assert.ok(catalog.strings[key].includes(catalog.strings['ui.4764231b3d54b1dfcd42']), locale);
+        assert.doesNotMatch(catalog.strings['messages.recoveryUnknownScope'], /\?/, locale);
+        if (['hi', 'ko', 'ru', 'zh-cn', 'zh-hans', 'zh-tw', 'zh-hant'].includes(locale))
+            assert.match(catalog.strings['messages.recoveryUnknownScope'], /[^\x00-\x7F]/, locale);
+        for (const [key, value] of Object.entries(english)) {
+            const numbers = value.match(/\d+/g);
+            if (numbers)
+                assert.deepEqual((catalog.strings[key].match(/\d+/g) || []).sort(), numbers.sort(), `${locale}: ${key}`);
+        }
+        const context = localization.createContext(english, catalog.strings, locale);
+        if (locale === 'ru') {
+            assert.equal(context.plural('messages.pages', 2, { count: 2 }), '\u0421\u0442\u0440\u0430\u043d\u0438\u0446: 2');
+            assert.equal(context.plural('messages.pages', 5, { count: 5 }), '\u0421\u0442\u0440\u0430\u043d\u0438\u0446: 5');
+        }
+        assert.ok(context.text('messages.selected', { choice: 'Example' }).includes('Example'), locale);
+        assert.ok(context.text('messages.recoveryDisabled', { category: 'Example' }).includes('Example'), locale);
+        assert.notEqual(context.text('messages.recoveryUnknownScope'), english['messages.recoveryUnknownScope'], locale);
+        const partial = { ...catalog.strings };
+        delete partial['diagnostics.eventsFailed'];
+        const partialContext = localization.createContext(english, partial, locale);
+        assert.equal(partialContext.text('diagnostics.eventsFailed'), english['diagnostics.eventsFailed'], locale);
+        assert.notEqual(localization.partialTranslationNotice(locale),
+            'This translation is incomplete. Missing text is shown in English.', locale);
+    }
+    const available = fs.readdirSync(dir).filter(name => name.endsWith('.json')).map(name => name.slice(0, -5));
+    for (const [locale, expected] of [['fr-CA', 'fr'], ['pt-PT', 'pt-pt'], ['pt-BR', 'en'],
+        ['zh-CN', 'zh-cn'], ['zh-TW', 'zh-tw'], ['zh-Hans-CN', 'zh-hans'],
+        ['zh-Hant-TW', 'zh-hant'], ['zh-Hani-CN', 'en']]) {
+        assert.equal(localization.resolveLocale(locale, available), expected);
+    }
+    const french = JSON.parse(fs.readFileSync(path.join(dir, 'fr.json'), 'utf8'));
+    assert.equal(french.strings['ui.efd400b92ab4fc402069'], 'Param\u00e8tres TuneIn avanc\u00e9s');
+    const chinese = JSON.parse(fs.readFileSync(path.join(dir, 'zh-cn.json'), 'utf8'));
+    assert.equal(chinese.strings['ui.efd400b92ab4fc402069'], 'TuneIn \u9ad8\u7ea7\u8bbe\u7f6e');
+});
+
+test('a draft catalog localizes the shared-library accessible help label', () => {
+    const dir = path.join(__dirname, '..', 'MediaBrowser.Plugins.TuneIn', 'Localization');
+    const english = JSON.parse(fs.readFileSync(path.join(dir, 'en.json'), 'utf8')).strings;
+    const french = JSON.parse(fs.readFileSync(path.join(dir, 'fr.json'), 'utf8')).strings;
+    const summary = {
+        childNodes: [],
+        attributes: { 'aria-label': english['library.languageHelp'], 'data-tunein-l10n':
+            JSON.stringify([['attr', 'aria-label', 'library.languageHelp']]) },
+        getAttribute(name) { return this.attributes[name]; },
+        setAttribute(name, value) { this.attributes[name] = value; }
+    };
+    const context = localization.createContext(english, french, 'fr');
+    assert.deepEqual(Array.from(context.renderStatic({ querySelectorAll: () => [summary] })), []);
+    assert.equal(summary.attributes['aria-label'], french['library.languageHelp']);
+});
+
 test('English dynamic catalog matches the dashboard message tables', () => {
     const configDir = path.join(__dirname, '..', 'MediaBrowser.Plugins.TuneIn', 'Configuration');
     const catalogDir = path.join(__dirname, '..', 'MediaBrowser.Plugins.TuneIn', 'Localization');

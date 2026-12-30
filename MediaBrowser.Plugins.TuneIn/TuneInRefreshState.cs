@@ -37,6 +37,9 @@ namespace MediaBrowser.Plugins.TuneIn
     {
         public string ConfigurationKey { get; set; }
         public string RequestedCategory { get; set; }
+        public string DebtId { get; set; }
+        [System.ComponentModel.DefaultValue(0L)]
+        public long Revision { get; set; }
         public int Retries { get; set; }
         public string Phase { get; set; } = "discovery";
         public List<TuneInDiscoveryImportPacing> DiscoveryImports { get; set; } = new List<TuneInDiscoveryImportPacing>();
@@ -125,6 +128,23 @@ namespace MediaBrowser.Plugins.TuneIn
         public List<TuneInFolderSnapshot> Folders { get; set; } = new List<TuneInFolderSnapshot>();
     }
 
+    public sealed class TuneInRefreshDebt
+    {
+        public string Id { get; set; }
+        public string Category { get; set; }
+        public bool ImportWasScoped { get; set; }
+        public bool DiscoveryPreview { get; set; }
+        public List<string> AffectedCategories { get; set; } = new List<string>();
+        public TuneInRefreshRecovery Recovery { get; set; }
+        public TuneInRefreshRecovery PreviousRecovery { get; set; }
+    }
+
+    public sealed class TuneInCategoryIdentity
+    {
+        public string Category { get; set; }
+        public string Key { get; set; }
+    }
+
     public sealed class TuneInRefreshCheckpoint
     {
         public string ConfigurationKey { get; set; }
@@ -134,10 +154,19 @@ namespace MediaBrowser.Plugins.TuneIn
         public string DirtyCategory { get; set; }
         public bool DirtyImportWasScoped { get; set; }
         public bool DirtyDiscoveryPreview { get; set; }
+        public List<TuneInRefreshDebt> RecoveryDebts { get; set; } = new List<TuneInRefreshDebt>();
+        public bool ShouldSerializeRecoveryDebts() => RecoveryDebts?.Count > 0;
+        public TuneInRefreshRecovery UnassociatedLegacyRecovery { get; set; }
         public int ChannelImportVersion { get; set; }
         public List<string> PendingCategories { get; set; } = new List<string>();
         public List<string> CleanedCategories { get; set; } = new List<string>();
         public bool NeedsImport { get; set; }
+        [System.ComponentModel.DefaultValue(false)]
+        public bool ConfigurationChangePending { get; set; }
+        public List<TuneInCategoryIdentity> CategoryIdentities { get; set; } = new List<TuneInCategoryIdentity>();
+        public bool ShouldSerializeCategoryIdentities() => CategoryIdentities?.Count > 0;
+        public List<string> NeedsImportCategories { get; set; } = new List<string>();
+        public bool ShouldSerializeNeedsImportCategories() => NeedsImportCategories?.Count > 0;
         public bool? CompleteBaseline { get; set; }
         public List<string> SuccessfulCategories { get; set; } = new List<string>();
     }
@@ -194,6 +223,29 @@ namespace MediaBrowser.Plugins.TuneIn
             WriteState(path, Serializer, checkpoint);
         }
 
+        internal TuneInRefreshCheckpoint MigrateLegacyRecovery()
+        {
+            var checkpoint = Read();
+            if (checkpoint?.DirtyCategory == null || checkpoint.RecoveryDebts.Count != 0) return checkpoint;
+            var recovery = ReadRecovery();
+            var matches = recovery == null || recovery.DebtId == null && recovery.ConfigurationKey == checkpoint.ConfigurationKey
+                && (recovery.RequestedCategory == null || recovery.RequestedCategory == checkpoint.DirtyCategory);
+            checkpoint.RecoveryDebts.Add(new TuneInRefreshDebt
+            {
+                Id = Guid.NewGuid().ToString("N"),
+                Category = checkpoint.DirtyCategory,
+                ImportWasScoped = checkpoint.DirtyImportWasScoped,
+                DiscoveryPreview = checkpoint.DirtyDiscoveryPreview,
+                AffectedCategories = checkpoint.DirtyImportWasScoped
+                    ? new List<string> { checkpoint.DirtyCategory }
+                    : new List<string>(),
+                Recovery = matches ? recovery : null
+            });
+            if (!matches) checkpoint.UnassociatedLegacyRecovery = recovery;
+            Write(checkpoint);
+            return checkpoint;
+        }
+
         internal TuneInDiscoveryCheckpoint ReadDiscovery(string configurationKey, string requestedCategory,
             DateTime now, TimeSpan maxAge)
         {
@@ -235,6 +287,12 @@ namespace MediaBrowser.Plugins.TuneIn
             WriteState(RecoveryPath, RecoverySerializer, recovery, 16384);
         }
 
+        internal void RetireRecovery(TuneInRefreshRecovery recovery)
+        {
+            ValidateRecovery(recovery);
+            WriteState(RecoveryPath + ".retired-" + Guid.NewGuid().ToString("N"), RecoverySerializer, recovery, 16384);
+        }
+
         internal void ClearRecovery()
         {
             if (RecoveryPath != null) File.Delete(RecoveryPath);
@@ -243,6 +301,8 @@ namespace MediaBrowser.Plugins.TuneIn
         private static void ValidateRecovery(TuneInRefreshRecovery recovery)
         {
             if (recovery == null || recovery.ConfigurationKey?.Length != 64
+                || recovery.DebtId != null && !Guid.TryParseExact(recovery.DebtId, "N", out _)
+                || recovery.Revision < 0 || recovery.Revision == long.MaxValue
                 || recovery.Retries < 0 || recovery.Retries > TuneInRefresh.InterruptionRetryLimit
                 || (recovery.Phase != "discovery" && recovery.Phase != "import")
                 || recovery.DiscoveryImports == null || recovery.DiscoveryImports.Count > 8
@@ -305,6 +365,26 @@ namespace MediaBrowser.Plugins.TuneIn
         {
             var validCategories = new[] { "local", "music", "language", "location", "talk", "sports", "podcast", "presets" };
             if (checkpoint == null || checkpoint.ConfigurationKey?.Length != 64
+                || checkpoint.RecoveryDebts == null || checkpoint.RecoveryDebts.Count > 1024
+                || checkpoint.RecoveryDebts.Any(debt => debt == null || !Guid.TryParseExact(debt.Id, "N", out _)
+                    || !validCategories.Contains(debt.Category) || debt.DiscoveryPreview && !debt.ImportWasScoped
+                    || debt.AffectedCategories == null || debt.AffectedCategories.Count > validCategories.Length
+                    || debt.AffectedCategories.Any(category => !validCategories.Contains(category))
+                    || debt.ImportWasScoped && debt.AffectedCategories.Any(category => category != debt.Category)
+                    || debt.AffectedCategories.Distinct(StringComparer.Ordinal).Count() != debt.AffectedCategories.Count)
+                || checkpoint.RecoveryDebts.Select(debt => debt.Id).Distinct(StringComparer.Ordinal).Count() != checkpoint.RecoveryDebts.Count
+                || checkpoint.RecoveryDebts.Count > 0
+                    && (checkpoint.DirtyCategory != checkpoint.RecoveryDebts[0].Category
+                        || checkpoint.DirtyImportWasScoped != checkpoint.RecoveryDebts[0].ImportWasScoped
+                        || checkpoint.DirtyDiscoveryPreview != checkpoint.RecoveryDebts[0].DiscoveryPreview)
+                || checkpoint.CategoryIdentities == null || checkpoint.CategoryIdentities.Count > 8
+                || checkpoint.CategoryIdentities.Any(identity => identity == null
+                    || !validCategories.Contains(identity.Category) || identity.Key?.Length != 64
+                    || identity.Key.Any(character => !Uri.IsHexDigit(character)))
+                || checkpoint.CategoryIdentities.Select(identity => identity.Category).Distinct(StringComparer.Ordinal).Count() != checkpoint.CategoryIdentities.Count
+                || checkpoint.NeedsImportCategories == null || checkpoint.NeedsImportCategories.Count > 8
+                || checkpoint.NeedsImportCategories.Any(category => !validCategories.Contains(category))
+                || checkpoint.NeedsImportCategories.Distinct(StringComparer.Ordinal).Count() != checkpoint.NeedsImportCategories.Count
                 || checkpoint.Categories == null || checkpoint.Categories.Count > 8
                 || checkpoint.PendingCategories == null || checkpoint.PendingCategories.Count > 8
                 || checkpoint.SuccessfulCategories == null || checkpoint.SuccessfulCategories.Count > 8
@@ -345,6 +425,26 @@ namespace MediaBrowser.Plugins.TuneIn
                 || (checkpoint.DirtyDiscoveryPreview && !checkpoint.DirtyImportWasScoped))
                 throw new InvalidDataException("Invalid TuneIn refresh state.");
 
+            foreach (var debt in checkpoint.RecoveryDebts)
+            {
+                if (debt.Recovery != null)
+                {
+                    ValidateRecovery(debt.Recovery);
+                    if (debt.Recovery.ConfigurationKey != checkpoint.ConfigurationKey)
+                        throw new InvalidDataException("TuneIn recovery configuration does not match its debt.");
+                    if (debt.Recovery.DebtId != null && debt.Recovery.DebtId != debt.Id)
+                        throw new InvalidDataException("TuneIn recovery operation does not match its debt.");
+                }
+                if (debt.PreviousRecovery != null)
+                {
+                    ValidateRecovery(debt.PreviousRecovery);
+                    if (debt.Recovery == null || debt.PreviousRecovery.ConfigurationKey != checkpoint.ConfigurationKey
+                        || debt.PreviousRecovery.RequestedCategory != debt.Recovery.RequestedCategory)
+                        throw new InvalidDataException("TuneIn recovery transition does not match its debt.");
+                }
+            }
+            if (checkpoint.UnassociatedLegacyRecovery != null) ValidateRecovery(checkpoint.UnassociatedLegacyRecovery);
+
             foreach (var category in checkpoint.Categories)
             {
                 if (category.Folders.Any(folder => folder == null || string.IsNullOrEmpty(folder.Id)
@@ -372,6 +472,11 @@ namespace MediaBrowser.Plugins.TuneIn
 
     }
 
+    internal sealed class TuneInPrefetchSkippedLinkException : Exception
+    {
+        internal TuneInPrefetchSkippedLinkException() : base("Skipped links require serial TuneIn discovery.") { }
+    }
+
     internal sealed class TuneInCatalogueSession
     {
         internal const int MaxPages = 128;
@@ -385,6 +490,7 @@ namespace MediaBrowser.Plugins.TuneIn
         private readonly HashSet<string> liveOnlyPages = new HashSet<string>(StringComparer.Ordinal);
         private readonly Dictionary<string, TaskCompletionSource<bool>> pending = new Dictionary<string, TaskCompletionSource<bool>>();
         private readonly AsyncLocal<FolderRead> currentFolder = new AsyncLocal<FolderRead>();
+        private readonly AsyncLocal<bool> prefetch = new AsyncLocal<bool>();
         // The pacer reports actual dispatch and response order, not when a fetch first queued.
         private static readonly AsyncLocal<RequestAttempt> currentRequest = new AsyncLocal<RequestAttempt>();
         private readonly Func<DateTime> clock;
@@ -432,6 +538,14 @@ namespace MediaBrowser.Plugins.TuneIn
             currentFolder.Value = skips;
             try { return (await read().ConfigureAwait(false), skips); }
             finally { currentFolder.Value = null; }
+        }
+
+        internal async Task<T> ReadPrefetchAsync<T>(Func<Task<T>> read)
+        {
+            var previous = prefetch.Value;
+            prefetch.Value = true;
+            try { return await read().ConfigureAwait(false); }
+            finally { prefetch.Value = previous; }
         }
 
         internal TuneInCatalogueSession(IEnumerable<TuneInCachedPage> cached, TimeSpan lifetime, Func<DateTime> clock,
@@ -486,6 +600,7 @@ namespace MediaBrowser.Plugins.TuneIn
             bool stationUrl = false)
         {
             if (skippedBrowseLink == null) return false;
+            if (prefetch.Value) throw new TuneInPrefetchSkippedLinkException();
             lock (gate)
             {
                 SkippedBrowseLinks++;
@@ -551,8 +666,14 @@ namespace MediaBrowser.Plugins.TuneIn
                         break;
                     }
                 }
-                // Both discovery readers share the same batch cancellation token.
-                await reservation.Task.ConfigureAwait(false);
+                if (token.CanBeCanceled)
+                {
+                    var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    using (token.Register(() => cancelled.TrySetResult(true)))
+                        await Task.WhenAny(reservation.Task, cancelled.Task).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                }
+                else await reservation.Task.ConfigureAwait(false);
             }
             try { return await FetchPageAsync(key, fetch, token).ConfigureAwait(false); }
             finally

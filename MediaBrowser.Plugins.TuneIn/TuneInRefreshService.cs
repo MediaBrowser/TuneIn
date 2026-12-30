@@ -73,6 +73,18 @@ namespace MediaBrowser.Plugins.TuneIn
     [Authenticated(Roles = "Admin")]
     public sealed class CancelTuneInRefresh : IReturn<TuneInRefreshStatus> { }
 
+    [Route("/TuneIn/Artwork/Refresh", "POST")]
+    [Authenticated(Roles = "Admin")]
+    public sealed class RefreshTuneInArtwork : IReturn<TuneInArtworkRefreshResult>
+    {
+        public string[] Categories { get; set; }
+    }
+
+    public sealed class TuneInArtworkRefreshResult
+    {
+        public string[] Categories { get; set; }
+    }
+
     [Route("/TuneIn/SettingsLock", "POST")]
     [Authenticated(Roles = "Admin")]
     public sealed class SetTuneInSettingsLock : IReturn<TuneInSettingsLock>
@@ -228,6 +240,15 @@ namespace MediaBrowser.Plugins.TuneIn
         {
             EnsureAdmin();
             return refresh.Cancel();
+        }
+
+        public async Task<object> Post(RefreshTuneInArtwork request)
+        {
+            EnsureAdmin();
+            return new TuneInArtworkRefreshResult
+            {
+                Categories = await refresh.RefreshArtwork(request.Categories).ConfigureAwait(false)
+            };
         }
 
         public TuneInSettingsLock Post(SetTuneInSettingsLock request)

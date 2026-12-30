@@ -23,6 +23,7 @@ namespace MediaBrowser.Plugins.TuneIn
     public sealed class GetTuneInArtworkUploadStatus
     {
         public string Operation { get; set; }
+        public bool Recover { get; set; }
     }
 
     public sealed class TuneInArtworkUploadStarted
@@ -49,6 +50,7 @@ namespace MediaBrowser.Plugins.TuneIn
     {
         public string State { get; set; }
         public string Message { get; set; }
+        public string Operation { get; set; }
         public TuneInArtworkUploadResult Result { get; set; }
     }
 
@@ -110,7 +112,7 @@ namespace MediaBrowser.Plugins.TuneIn
         public object Get(GetTuneInArtworkUploadStatus request)
         {
             EnsureAdmin();
-            return coordinator.Status(request.Operation);
+            return coordinator.Status(request.Operation, request.Recover);
         }
 
         public async Task<object> Post(InstallTuneInArtwork request)
@@ -142,6 +144,7 @@ namespace MediaBrowser.Plugins.TuneIn
         private readonly SemaphoreSlim gate = new SemaphoreSlim(1, 1);
         private readonly object statusGate = new object();
         private TuneInArtworkUploadStatus status = new TuneInArtworkUploadStatus { State = "idle" };
+        private long diagnosticStageStarted;
         private string operation;
         private Task<TuneInArtworkUploadResult> operationTask;
         private Candidate candidate;
@@ -169,13 +172,15 @@ namespace MediaBrowser.Plugins.TuneIn
             expiryTimer = new Timer(ExpireCandidate, null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
         }
 
-        internal TuneInArtworkUploadStatus Status(string requestedOperation = null)
+        internal TuneInArtworkUploadStatus Status(string requestedOperation = null, bool recover = false)
         {
             lock (statusGate)
             {
                 if (requestedOperation != null && requestedOperation != operation)
                     throw new InvalidOperationException("The artwork upload is no longer available.");
                 var result = new TuneInArtworkUploadStatus { State = status.State, Message = status.Message };
+                if (recover && operationTask != null && !operationTask.IsFaulted && !operationTask.IsCanceled)
+                    result.Operation = operation;
                 if (requestedOperation != null && operationTask != null)
                 {
                     if (operationTask.IsFaulted)
@@ -312,6 +317,7 @@ namespace MediaBrowser.Plugins.TuneIn
                     Manifest = manifest, ManifestHash = HashFile(Path.Combine(content, "tunein-artwork.json")),
                     Expires = DateTime.UtcNow.AddMinutes(30) };
                 VerifyStaged(staged, content, token);
+                TuneInDiagnosticsService.RecordOperation("artwork", "images", "completed", 0, manifest.Images.Count);
                 SetStatus("scanning");
                 var scanned = scan(content, token);
                 token.ThrowIfCancellationRequested();
@@ -363,8 +369,8 @@ namespace MediaBrowser.Plugins.TuneIn
                 result.CleanupPending = cleanupPending;
                 result.AffectedCategories = affected;
                 try { ClearCandidate(); }
-                catch (IOException) { result.CleanupPending = true; candidate = null; }
-                catch (UnauthorizedAccessException) { result.CleanupPending = true; candidate = null; }
+                catch (IOException) { result.CleanupPending = true; ForgetCandidate(); }
+                catch (UnauthorizedAccessException) { result.CleanupPending = true; ForgetCandidate(); }
                 SetStatus("installed", result.CleanupPending ? "Installation succeeded; staging or backup cleanup is pending." : null);
                 return result;
             }
@@ -464,14 +470,39 @@ namespace MediaBrowser.Plugins.TuneIn
         {
             if (candidate == null) return;
             if (Directory.Exists(candidate.Staging)) Directory.Delete(candidate.Staging, true);
+            ForgetCandidate();
+        }
+
+        private void ForgetCandidate()
+        {
             candidate = null;
             lock (statusGate) { operation = null; operationTask = null; }
         }
 
         private void SetStatus(string state, string message = null)
         {
-            lock (statusGate) status = new TuneInArtworkUploadStatus { State = state, Message = message };
+            lock (statusGate)
+            {
+                var previous = DiagnosticStage(status.State);
+                var next = DiagnosticStage(state);
+                if (previous != null && previous != next)
+                {
+                    var elapsed = (int)Math.Min(3600000, Math.Max(0,
+                        (System.Diagnostics.Stopwatch.GetTimestamp() - diagnosticStageStarted) * 1000.0 / System.Diagnostics.Stopwatch.Frequency));
+                    TuneInDiagnosticsService.RecordOperation("artwork", previous, state == "error" ? "failed" : "completed", elapsed);
+                }
+                if (next != null && previous != next)
+                {
+                    diagnosticStageStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+                    TuneInDiagnosticsService.RecordOperation("artwork", next, "started", 0);
+                }
+                status = new TuneInArtworkUploadStatus { State = state, Message = message };
+            }
         }
+
+        private static string DiagnosticStage(string state) => state == "uploading" ? "upload"
+            : state == "validating" ? "validation" : state == "scanning" ? "scan"
+            : state == "installing" ? "installation" : null;
 
         private string[] Affected(Candidate value)
         {

@@ -33,12 +33,36 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
         [InlineData("<MaxStationCount>500</MaxStationCount>", 500)]
         [InlineData("<MaxStationCount>2500</MaxStationCount>", 2500)]
         [InlineData("<MaxStationCount xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance' xsi:nil='true' />", null)]
+        [InlineData("<MaxStationCountUnlimited>true</MaxStationCountUnlimited>", null)]
         public void StationLimitDefaultsWithoutOverwritingSavedValues(string setting, int? expected)
         {
             using var reader = new StringReader("<PluginConfiguration>" + setting + "</PluginConfiguration>");
             var config = (PluginConfiguration)new XmlSerializer(typeof(PluginConfiguration)).Deserialize(reader);
             Assert.Equal(expected, config.MaxStationCount);
             Assert.Equal(expected, new ConfigurationSnapshot(config).Value.MaxStationCount);
+        }
+
+        [Theory]
+        [InlineData(null)]
+        [InlineData(500)]
+        [InlineData(100000)]
+        public void StationLimitSurvivesNullOmittingJsonAndXmlRoundTrip(int? maximum)
+        {
+            var original = Ready();
+            original.MaxStationCount = maximum;
+            var options = new System.Text.Json.JsonSerializerOptions
+            {
+                DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+            };
+            var json = System.Text.Json.JsonSerializer.Serialize(original, options);
+            var received = System.Text.Json.JsonSerializer.Deserialize<PluginConfiguration>(json);
+            Assert.Equal(maximum, received.MaxStationCount);
+            Assert.Equal(!maximum.HasValue, received.MaxStationCountUnlimited);
+            var serializer = new XmlSerializer(typeof(PluginConfiguration));
+            using var xml = new StringWriter();
+            serializer.Serialize(xml, received);
+            var restored = (PluginConfiguration)serializer.Deserialize(new StringReader(xml.ToString()));
+            Assert.Equal(maximum, restored.MaxStationCount);
         }
 
         [Theory]
@@ -79,8 +103,9 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
         [InlineData(null, 3, true)]
         [InlineData(5, 50, true)]
         [InlineData(10000, 5, true)]
+        [InlineData(100000, 5, true)]
         [InlineData(4, 5, false)]
-        [InlineData(10001, 5, false)]
+        [InlineData(100001, 5, false)]
         [InlineData(250, 2, false)]
         [InlineData(250, 51, false)]
         public void DiscoveryLimitsValidateWithoutChangingStationIdentity(int? maximum, int depth, bool valid)
@@ -166,8 +191,8 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                 + "<outline type='audio' text='Radio' guide_id='s1'/>")));
             var before = directory.Snapshot();
             var legacyOverrides = new System.Xml.Serialization.XmlAttributeOverrides();
-            foreach (var member in new[] { "RefreshSchedules", "ApiRequestIntervalSeconds", "MaximumSimultaneousCatalogRequests", "MaximumRateLimitWaitMinutes", "MaximumConsecutiveRateLimitRetries", "EnableForbiddenRetries", "MaximumForbiddenRetries", "DiscoveryDeadlineHours", "ImportDeadlineHours", "MaxStationCount", "TraversalDepthLimit", "EnableCatalogIdentityDiagnostics", "CaptureCatalogErrorResponse", "VerifyStoredLibraryAfterImport", "StoredLibraryObservationSeconds", "AllowDirectHlsPlayback", "HideRegionalGenres",
-                "IncludeMusicSubgenres", "LibraryLanguage", "AllowPartialCatalogImport", "EnableDiscoveryProgressiveImport", "DiscoveryImportRiskVersion",
+            foreach (var member in new[] { "RefreshSchedules", "ApiRequestIntervalSeconds", "MaximumSimultaneousCatalogRequests", "MaximumRateLimitWaitMinutes", "MaximumConsecutiveRateLimitRetries", "EnableForbiddenRetries", "MaximumForbiddenRetries", "DiscoveryDeadlineHours", "ImportDeadlineHours", "MaxStationCount", "MaxStationCountUnlimited", "TraversalDepthLimit", "EnableCatalogIdentityDiagnostics", "CaptureCatalogErrorResponse", "VerifyStoredLibraryAfterImport", "StoredLibraryObservationSeconds", "AllowDirectHlsPlayback", "HideRegionalGenres",
+                "IncludeMusicSubgenres", "LibraryLanguage", "AllowPartialCatalogImport", "EnableOverlappedCategoryDiscovery", "EnableDiscoveryProgressiveImport", "DiscoveryImportRiskVersion",
                 "DiscoveryImportRiskAcceptedUtc", "DiscoveryImportRiskToken", "ProgressiveFirstEntries",
                 "ProgressiveMinimumNewEntries", "ProgressiveMinimumGrowthPercent", "ProgressiveMinimumIntervalSeconds",
                 "ProgressiveMaximumPasses", "HasStartedCatalogRefresh", "SkipOptionalStartupChecks",
@@ -368,6 +393,35 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             }
             Assert.Equal(new[] { false, true, false, false, false, false }, requests);
         }
+
+        [Fact]
+        public async Task CancellingACoalescedWaiterDoesNotCancelTheOwnerOrOtherWaiters()
+        {
+            var session = new TuneInCatalogueSession(null, TimeSpan.FromMinutes(1), () => DateTime.UtcNow,
+                timings: new TuneInRefreshTimings());
+            var request = new DirectoryRequest();
+            request.Parameters.Add("id", "r10");
+            var page = new TaskCompletionSource<XDocument>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var first = session.FetchAsync(request, () => page.Task, CancellationToken.None);
+            using var cancellation = new CancellationTokenSource();
+            var cancelled = session.FetchAsync(request.Copy(), () => throw new InvalidOperationException("Duplicate fetch"),
+                cancellation.Token);
+            var other = session.FetchAsync(request.Copy(), () => throw new InvalidOperationException("Duplicate fetch"),
+                CancellationToken.None);
+            cancellation.Cancel();
+            try
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.False(first.IsCompleted);
+                Assert.False(other.IsCompleted);
+            }
+            finally
+            {
+                page.TrySetResult(Opml("<outline type='audio' guide_id='s1'/>"));
+            }
+            await Task.WhenAll(first, other).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
         [Fact]
         public async Task PartialImportPolicyPreservesNavigationAndDiscoveryIdentity()
         {
@@ -1626,8 +1680,8 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
         [Theory]
         [InlineData("de-DE", "Musik")]
         [InlineData("ja-JP", "音楽")]
-        [InlineData("fr-FR", "Music")]
-        [InlineData("zh-TW", "Music")]
+        [InlineData("fr-FR", "Musique")]
+        [InlineData("zh-TW", "音樂")]
         [InlineData("en-GB", "Music")]
         public void LibraryCategoryNamesUseBundledCatalogOrCanonicalFallback(string locale, string expected)
         {

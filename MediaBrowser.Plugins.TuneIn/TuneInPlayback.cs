@@ -100,6 +100,9 @@ namespace MediaBrowser.Plugins.TuneIn
             var entry = Validate(snapshot, id);
             var scope = new PlaybackScope(directory, snapshot, token, entry);
             TuneInAudioSource source = null;
+            var diagnosticTimer = System.Diagnostics.Stopwatch.StartNew();
+            var diagnosticOutcome = "failed";
+            TuneInDiagnosticsService.RecordOperation("playback", "open", "started", 0);
             try
             {
                 scope.Check();
@@ -112,13 +115,30 @@ namespace MediaBrowser.Plugins.TuneIn
                 }
                 source = await OpenPlanAsync(plan, snapshot, scope, decode, scope.Token).ConfigureAwait(false);
                 scope.Check();
+                var mediaType = source.ContentType;
+                var format = string.Equals(mediaType, "audio/mpeg", StringComparison.OrdinalIgnoreCase) ? "format_mp3"
+                    : string.Equals(mediaType, "audio/aac", StringComparison.OrdinalIgnoreCase) ? "format_aac" : "format_other";
+                TuneInDiagnosticsService.RecordOperation("playback", format, "completed", 0);
+                diagnosticOutcome = "completed";
                 return new TuneInAudioSource(new ScopedStream(source, scope, warning), source.ContentType);
+            }
+            catch (OperationCanceledException)
+            {
+                diagnosticOutcome = "cancelled";
+                try { source?.Dispose(); }
+                finally { scope.Dispose(); }
+                throw;
             }
             catch
             {
                 try { source?.Dispose(); }
                 finally { scope.Dispose(); }
                 throw;
+            }
+            finally
+            {
+                TuneInDiagnosticsService.RecordOperation("playback", "open", diagnosticOutcome,
+                    (int)Math.Min(3600000, diagnosticTimer.ElapsedMilliseconds));
             }
         }
 
@@ -132,9 +152,12 @@ namespace MediaBrowser.Plugins.TuneIn
 
         private async Task<PlaybackPlan> ResolveAsync(ConfigurationSnapshot snapshot, string id, CancellationToken token)
         {
-            var entry = Validate(snapshot, id);
+            var diagnosticTimer = System.Diagnostics.Stopwatch.StartNew();
+            var diagnosticOutcome = "failed";
+            TuneInDiagnosticsService.RecordOperation("playback", "resolution", "started", 0);
             try
             {
+                var entry = Validate(snapshot, id);
                 var stationId = entry.PodcastShow
                     ? await ResolvePodcastEpisodeAsync(entry.StationId, snapshot, token).ConfigureAwait(false)
                     : entry.StationId;
@@ -145,10 +168,13 @@ namespace MediaBrowser.Plugins.TuneIn
                 request.Parameters["formats"] = "mp3,aac";
                 if (entry.Category == "presets") request.Parameters["username"] = snapshot.Value.Username;
                 var playlist = await ReadPlaylistAsync(request.Url, snapshot, token).ConfigureAwait(false);
-                return await ExpandAsync(ParseUrls(playlist.Text, playlist.Url, provider: true), snapshot, 0,
+                var plan = await ExpandAsync(ParseUrls(playlist.Text, playlist.Url, provider: true), snapshot, 0,
                     new HashSet<string>(StringComparer.Ordinal) { playlist.Url.AbsoluteUri }, new int[1], token)
                     .ConfigureAwait(false);
+                diagnosticOutcome = "completed";
+                return plan;
             }
+            catch (OperationCanceledException) { diagnosticOutcome = "cancelled"; throw; }
             catch (PlaylistLimitFailure error)
             {
                 warning?.Invoke("TuneIn playback resolution failed: " + error.Message);
@@ -158,6 +184,11 @@ namespace MediaBrowser.Plugins.TuneIn
             {
                 warning?.Invoke("TuneIn playback resolution failed: " + DescribeFailure(error));
                 throw;
+            }
+            finally
+            {
+                TuneInDiagnosticsService.RecordOperation("playback", "resolution", diagnosticOutcome,
+                    (int)Math.Min(3600000, diagnosticTimer.ElapsedMilliseconds));
             }
         }
 

@@ -20,7 +20,7 @@ namespace MediaBrowser.Plugins.TuneIn.Configuration
         internal const int MinImportDeadlineHours = 1;
         internal const int MaxImportDeadlineHours = 100;
         internal const int MinMaxStationCount = 5;
-        internal const int MaxMaxStationCount = 10000;
+        internal const int MaxMaxStationCount = 100000;
         internal const int MinTraversalDepthLimit = 3;
         internal const int MaxTraversalDepthLimit = 50;
         internal const int DefaultTraversalDepthLimit = 10;
@@ -37,6 +37,12 @@ namespace MediaBrowser.Plugins.TuneIn.Configuration
         public int DiscoveryDeadlineHours { get; set; } = 12;
         public int ImportDeadlineHours { get; set; } = 24;
         public int? MaxStationCount { get; set; } = 1000;
+        // A non-null signal preserves unlimited when the host omits null JSON properties.
+        public bool MaxStationCountUnlimited
+        {
+            get => !MaxStationCount.HasValue;
+            set { if (value) MaxStationCount = null; }
+        }
         public int TraversalDepthLimit { get; set; } = DefaultTraversalDepthLimit;
         public bool EnableCatalogIdentityDiagnostics { get; set; }
         public bool CaptureCatalogErrorResponse { get; set; }
@@ -47,6 +53,7 @@ namespace MediaBrowser.Plugins.TuneIn.Configuration
         public bool IncludeMusicSubgenres { get; set; } = true;
         public string LibraryLanguage { get; set; } = "en";
         public bool AllowPartialCatalogImport { get; set; } = true;
+        public bool EnableOverlappedCategoryDiscovery { get; set; }
         public bool EnableDiscoveryProgressiveImport { get; set; }
         public int DiscoveryImportRiskVersion { get; set; }
         public DateTime? DiscoveryImportRiskAcceptedUtc { get; set; }

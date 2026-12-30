@@ -56,6 +56,11 @@ namespace MediaBrowser.Plugins.TuneIn
         public DateTime? FinishedUtc { get; set; }
         public string DirtyCategory { get; set; }
         public bool DirtyImportWasScoped { get; set; }
+        public TuneInRecoveryDebtStatus[] RecoveryDebts { get; set; }
+        public bool HasUnassociatedRecovery { get; set; }
+        public bool RecoveryConfigurationMismatch { get; set; }
+        public bool ConfigurationChangeInterrupted { get; set; }
+        public bool IdentityStateUnavailable { get; set; }
         public bool ScheduleWaitingForRecovery { get; set; }
         public string RecoveryCategory { get; set; }
         public string RecoveryId { get; set; }
@@ -132,6 +137,17 @@ namespace MediaBrowser.Plugins.TuneIn
         public string StoredLibraryVerification { get; set; }
     }
 
+    public sealed class TuneInRecoveryDebtStatus
+    {
+        public string Id { get; set; }
+        public string Category { get; set; }
+        public string Name { get; set; }
+        public bool ImportWasScoped { get; set; }
+        public bool DiscoveryPreview { get; set; }
+        public bool CategoryEnabled { get; set; }
+        public string[] AffectedCategories { get; set; }
+    }
+
     public sealed class TuneInRefreshFailureLog
     {
         public string Text { get; set; }
@@ -142,6 +158,7 @@ namespace MediaBrowser.Plugins.TuneIn
     internal sealed class TuneInRefresh : IDisposable
     {
         private const int ChannelImportVersion = 2;
+        private const long OverlapDiscoveryBudget = 64L * 1024 * 1024;
         private static readonly TimeSpan DiscoveryCheckpointInterval = TimeSpan.FromMinutes(5);
         private static readonly string[] RefreshCategoryOrder = ConfigurationSnapshot.CategoryKeys;
         internal const int InterruptionRetryLimit = 3;
@@ -180,6 +197,8 @@ namespace MediaBrowser.Plugins.TuneIn
             new Dictionary<string, TuneInCachedPage>(StringComparer.Ordinal);
         private PendingImport pendingImport;
         private TuneInRefreshRecovery activeRecovery;
+        private bool activeRecoveryWasResumed;
+        private string activeDebtId;
         private readonly Dictionary<string, (int IntervalHours, DateTime DueUtc)> scheduled =
             new Dictionary<string, (int, DateTime)>(StringComparer.Ordinal);
         private bool schedulesLoaded;
@@ -196,6 +215,10 @@ namespace MediaBrowser.Plugins.TuneIn
         private bool hasSuccessfulCategoryRefresh;
         private string dirtyCategory;
         private bool dirtyImportWasScoped;
+        private List<TuneInRefreshDebt> recoveryDebts = new List<TuneInRefreshDebt>();
+        private bool hasUnassociatedRecovery;
+        private bool recoveryConfigurationMismatch;
+        private bool configurationChangeInterrupted;
         private CommittedCatalogue committed = new CommittedCatalogue(null,
             new Dictionary<string, ChannelItemResult>(StringComparer.Ordinal));
         private CancellationTokenSource cancellation;
@@ -223,6 +246,7 @@ namespace MediaBrowser.Plugins.TuneIn
 
         private sealed class PendingImport
         {
+            internal string DebtId;
             internal string DiscoveryKey;
             internal string RequestedCategory;
             internal bool AllowPartial;
@@ -280,6 +304,9 @@ namespace MediaBrowser.Plugins.TuneIn
             this.stationIds = stationIds ?? (countStations == null
                 ? (Func<TuneInChannel, string, CancellationToken, HashSet<string>>)((channel, folder, token) => channel.CategoryStationIds(folder, token))
                 : null);
+            var identityError = directory.LoadItemKeys(store);
+            if (identityError != null)
+                logger?.Error("TuneIn refresh identity state could not be read ({0}); preserving state and blocking catalog operations.", identityError.GetType().Name);
             statusConfiguration = directory.Snapshot();
             LoadCategoryStates(statusConfiguration);
         }
@@ -313,6 +340,24 @@ namespace MediaBrowser.Plugins.TuneIn
                         ? " (1 import timeout)" : $" ({copy.ImportTimeouts} import timeouts)";
                 copy.DirtyCategory = dirtyCategory;
                 copy.DirtyImportWasScoped = dirtyImportWasScoped;
+                copy.RecoveryDebts = recoveryDebts.Select(debt => new TuneInRecoveryDebtStatus
+                {
+                    Id = debt.Id, Category = debt.Category, ImportWasScoped = debt.ImportWasScoped,
+                    Name = TuneInBrowsing.CategoryName(debt.Category),
+                    DiscoveryPreview = debt.DiscoveryPreview, CategoryEnabled = snapshot.Enabled(debt.Category),
+                    AffectedCategories = debt.AffectedCategories.ToArray()
+                }).ToArray();
+                if (copy.RecoveryDebts.Length == 0 && dirtyCategory != null)
+                    copy.RecoveryDebts = new[] { new TuneInRecoveryDebtStatus
+                    {
+                        Category = dirtyCategory, Name = TuneInBrowsing.CategoryName(dirtyCategory),
+                        ImportWasScoped = dirtyImportWasScoped, CategoryEnabled = snapshot.Enabled(dirtyCategory),
+                        AffectedCategories = dirtyImportWasScoped ? new[] { dirtyCategory } : Array.Empty<string>()
+                    } };
+                copy.HasUnassociatedRecovery = hasUnassociatedRecovery;
+                copy.RecoveryConfigurationMismatch = recoveryConfigurationMismatch;
+                copy.ConfigurationChangeInterrupted = configurationChangeInterrupted;
+                copy.IdentityStateUnavailable = directory.IdentityStateUnavailable;
                 copy.ScheduleWaitingForRecovery = scheduleWaitingForRecovery;
                 copy.RecoveryCategory = copy.Busy ? null : (snapshot.Enabled(dirtyCategory) ? dirtyCategory : null) ??
                     (copy.State == "Error" && snapshot.Enabled(activeRequest ?? copy.Category) ? activeRequest ?? copy.Category : null);
@@ -368,6 +413,10 @@ namespace MediaBrowser.Plugins.TuneIn
                 if (category != null && !snapshot.Enabled(category))
                     throw new ArgumentException("Choose a category enabled by the saved TuneIn configuration.", nameof(category));
                 var current = Status();
+                if (current.IdentityStateUnavailable)
+                    throw new InvalidOperationException("TuneIn refresh state is unreadable. Preserve the state files and restore a matching backup before restarting Emby.");
+                if (current.RecoveryConfigurationMismatch)
+                    throw new InvalidOperationException("TuneIn recovery state belongs to a different configuration and must be reviewed before refreshing.");
                 if (current.Busy)
                 {
                     if (resumeFirst.HasValue || cancellation.IsCancellationRequested)
@@ -422,7 +471,7 @@ namespace MediaBrowser.Plugins.TuneIn
                             {
                                 if (cancellation.IsCancellationRequested || disposed) break;
                                 activeRecovery.Retries++;
-                                store.WriteRecovery(activeRecovery);
+                                WriteActiveRecovery();
                                 status = new TuneInRefreshStatus
                                 {
                                     State = "Running", Phase = "Preparing", Category = next,
@@ -446,8 +495,16 @@ namespace MediaBrowser.Plugins.TuneIn
                     {
                         lock (gate)
                         {
-                            // Shutdown leaves the active marker for the next server instance.
-                            if (!disposed) store.ClearRecovery();
+                            // Keep unfinished discovery pacing unless it is already saved in the checkpoint.
+                            if (!disposed)
+                            {
+                                var checkpoint = store.Read();
+                                if (status.State != "Error" && status.State != "Cancelled" && status.State != "TimedOut"
+                                        && (status.State != "BaselineRequired" || !activeRecoveryWasResumed)
+                                    || RecoveryIsRecorded(checkpoint, activeRecovery))
+                                    store.ClearRecovery();
+                                hasUnassociatedRecovery = HasUnassociatedRecovery(checkpoint, store.ReadRecovery());
+                            }
                             if (disposed || cancellation.IsCancellationRequested || queue.Count == 0)
                             {
                                 queue.Clear();
@@ -455,7 +512,7 @@ namespace MediaBrowser.Plugins.TuneIn
                                 return;
                             }
                             next = queue.Dequeue();
-                            Prepare(snapshot, next);
+                            Prepare(snapshot, next, ResumeRecovery(snapshot, next));
                         }
                     }
                     catch (Exception error)
@@ -492,10 +549,19 @@ namespace MediaBrowser.Plugins.TuneIn
 
         private void Prepare(ConfigurationSnapshot snapshot, string category, TuneInRefreshRecovery recovery = null)
         {
+            var checkpoint = store.MigrateLegacyRecovery();
+            if (checkpoint?.ConfigurationKey == snapshot.Key)
+            {
+                recoveryDebts = checkpoint.RecoveryDebts.ToList();
+                hasUnassociatedRecovery = HasUnreconciledSetAside(checkpoint);
+            }
             scheduleWaitingForRecovery = false;
             storedLibraryVerification.Clear();
+            activeRecoveryWasResumed = recovery != null;
             activeRecovery = recovery ?? new TuneInRefreshRecovery { ConfigurationKey = snapshot.Key, RequestedCategory = category };
-            store.WriteRecovery(activeRecovery);
+            activeDebtId = checkpoint?.RecoveryDebts.Any(debt => IsResumedDebt(debt, activeRecovery)) == true
+                ? activeRecovery.DebtId : null;
+            WriteActiveRecovery();
             cancellation?.Dispose();
             cancellation = new CancellationTokenSource();
             activeRequest = category;
@@ -524,9 +590,71 @@ namespace MediaBrowser.Plugins.TuneIn
 
         private TuneInRefreshRecovery ResumeRecovery(ConfigurationSnapshot snapshot, string category)
         {
+            var checkpoint = store.MigrateLegacyRecovery();
             var recovery = store.ReadRecovery();
-            if (recovery == null) return null;
-            if (recovery.ConfigurationKey == snapshot.Key && snapshot.Ready
+            if (recovery != null && checkpoint != null)
+            {
+                var transitions = checkpoint.RecoveryDebts.Where(debt =>
+                    debt.Recovery != null && SameRecovery(debt.PreviousRecovery, recovery)).ToArray();
+                if (transitions.Length > 1)
+                    throw new InvalidOperationException("Ambiguous TuneIn recovery transitions require review.");
+                if (transitions.Length == 1)
+                    recovery = CopyRecovery(transitions[0].Recovery);
+            }
+            if (recovery?.DebtId != null && checkpoint != null)
+            {
+                var associated = checkpoint.RecoveryDebts.FirstOrDefault(debt => debt.Id == recovery.DebtId);
+                var recorded = associated?.Recovery;
+                if (recorded != null && recorded.DebtId == recovery.DebtId)
+                {
+                    if (recorded.ConfigurationKey != recovery.ConfigurationKey
+                        || recorded.RequestedCategory != recovery.RequestedCategory
+                        || recorded.Revision == recovery.Revision && !SameRecovery(recorded, recovery)
+                        || recorded.Revision < recovery.Revision && !RecoveryProgresses(recorded, recovery)
+                        || recorded.Revision > recovery.Revision && !RecoveryProgresses(recovery, recorded))
+                        throw new InvalidOperationException("Conflicting TuneIn recovery records require review.");
+                    if (recovery.Revision > recorded.Revision)
+                    {
+                        associated.Recovery = CopyRecovery(recovery);
+                        store.Write(checkpoint);
+                    }
+                    else if (recorded.Revision > recovery.Revision)
+                        recovery = CopyRecovery(recorded);
+                }
+            }
+            var setAside = checkpoint?.UnassociatedLegacyRecovery;
+            if (setAside != null && setAside.ConfigurationKey == snapshot.Key && setAside.RequestedCategory == category
+                && HoldsNoImportState(setAside) && (recovery == null || HoldsNoImportState(recovery)))
+            {
+                recovery = setAside;
+                store.WriteRecovery(recovery);
+                checkpoint.UnassociatedLegacyRecovery = null;
+                store.Write(checkpoint);
+                hasUnassociatedRecovery = false;
+            }
+            if (recovery != null && (recovery.ConfigurationKey != snapshot.Key || recovery.RequestedCategory != category
+                    || recovery.Retries >= InterruptionRetryLimit
+                    || checkpoint?.RecoveryDebts.Count > 0 || checkpoint?.UnassociatedLegacyRecovery != null)
+                && !(checkpoint?.UnassociatedLegacyRecovery != null && HoldsNoImportState(recovery))
+                && !(checkpoint?.RecoveryDebts.Any(debt => SameRecovery(debt.Recovery, recovery)) == true)
+                && !SameRecovery(checkpoint?.UnassociatedLegacyRecovery, recovery))
+            {
+                if (checkpoint == null)
+                    checkpoint = new TuneInRefreshCheckpoint
+                    {
+                        ConfigurationKey = snapshot.Key,
+                        StartedUtc = clock(),
+                        SavedUtc = clock(),
+                        CompleteBaseline = false
+                    };
+                if (checkpoint.UnassociatedLegacyRecovery != null
+                    && !SameRecovery(checkpoint.UnassociatedLegacyRecovery, recovery))
+                    throw new InvalidOperationException("Multiple unassociated TuneIn recovery records require review.");
+                checkpoint.UnassociatedLegacyRecovery = recovery;
+                store.Write(checkpoint);
+                hasUnassociatedRecovery = HasUnreconciledSetAside(checkpoint);
+            }
+            if (recovery != null && recovery.ConfigurationKey == snapshot.Key && snapshot.Ready
                 && recovery.RequestedCategory == category && recovery.Retries < InterruptionRetryLimit)
             {
                 recovery.Retries++;
@@ -534,8 +662,97 @@ namespace MediaBrowser.Plugins.TuneIn
                     category ?? "all", recovery.Retries, InterruptionRetryLimit);
                 return recovery;
             }
-            store.ClearRecovery();
-            return null;
+            if (recovery != null) store.ClearRecovery();
+            recovery = checkpoint?.RecoveryDebts.AsEnumerable().Reverse()
+                .Select(debt => debt.Recovery)
+                .FirstOrDefault(saved => saved != null && saved.ConfigurationKey == snapshot.Key
+                    && saved.RequestedCategory == category && saved.Retries < InterruptionRetryLimit);
+            if (recovery != null) recovery.Retries++;
+            return recovery;
+        }
+
+        // An import records its phase and debt before writing, so these records have nothing to reconcile.
+        private static bool HoldsNoImportState(TuneInRefreshRecovery recovery) =>
+            recovery.DebtId == null && recovery.Phase == "discovery" && recovery.DiscoveryImports.Count == 0;
+
+        private static bool SameRecovery(TuneInRefreshRecovery left, TuneInRefreshRecovery right) =>
+            left != null && right != null && left.ConfigurationKey == right.ConfigurationKey
+            && left.RequestedCategory == right.RequestedCategory && left.DebtId == right.DebtId
+            && left.Revision == right.Revision && left.Retries == right.Retries
+            && left.Phase == right.Phase && left.DiscoveryImports.Count == right.DiscoveryImports.Count
+            && left.DiscoveryImports.Zip(right.DiscoveryImports, (a, b) => a.Category == b.Category
+                && a.Passes == b.Passes && a.Entries == b.Entries && a.LastUtc == b.LastUtc).All(equal => equal);
+
+        private static bool RecoveryProgresses(TuneInRefreshRecovery previous, TuneInRefreshRecovery next) =>
+            next.Retries >= previous.Retries && previous.DiscoveryImports.All(old =>
+                next.DiscoveryImports.Any(current => current.Category == old.Category
+                    && current.Passes >= old.Passes && current.Entries >= old.Entries
+                    && current.LastUtc >= old.LastUtc));
+
+        private static bool IsResumedDebt(TuneInRefreshDebt debt, TuneInRefreshRecovery recovery)
+        {
+            if (recovery?.DebtId == null || debt.Id != recovery.DebtId || recovery.Retries == 0) return false;
+            var beforeRetry = CopyRecovery(recovery);
+            beforeRetry.Retries--;
+            return SameRecovery(debt.Recovery, beforeRetry);
+        }
+
+        private static bool RecoveryIsRecorded(TuneInRefreshCheckpoint checkpoint, TuneInRefreshRecovery recovery) =>
+            checkpoint != null && (checkpoint.RecoveryDebts.Any(debt => SameRecovery(debt.Recovery, recovery))
+                || SameRecovery(checkpoint.UnassociatedLegacyRecovery, recovery));
+
+        // Records that reached no import are kept for retry limits but have nothing to reconcile.
+        private static bool HasUnassociatedRecovery(TuneInRefreshCheckpoint checkpoint, TuneInRefreshRecovery recovery) =>
+            HasUnreconciledSetAside(checkpoint) || recovery != null && !HoldsNoImportState(recovery)
+            && !RecoveryIsRecorded(checkpoint, recovery)
+            && !(checkpoint?.DirtyCategory != null && checkpoint.RecoveryDebts.Count == 0
+                && recovery.ConfigurationKey == checkpoint.ConfigurationKey
+                && (recovery.RequestedCategory == null || recovery.RequestedCategory == checkpoint.DirtyCategory));
+
+        private static bool HasUnreconciledSetAside(TuneInRefreshCheckpoint checkpoint) =>
+            checkpoint?.UnassociatedLegacyRecovery != null && !HoldsNoImportState(checkpoint.UnassociatedLegacyRecovery);
+
+        private static TuneInRefreshRecovery CopyRecovery(TuneInRefreshRecovery recovery) =>
+            recovery == null ? null : new TuneInRefreshRecovery
+            {
+                ConfigurationKey = recovery.ConfigurationKey,
+                RequestedCategory = recovery.RequestedCategory,
+                DebtId = recovery.DebtId,
+                Revision = recovery.Revision,
+                Retries = recovery.Retries,
+                Phase = recovery.Phase,
+                DiscoveryImports = recovery.DiscoveryImports.Select(pacing => new TuneInDiscoveryImportPacing
+                {
+                    Category = pacing.Category, Passes = pacing.Passes,
+                    Entries = pacing.Entries, LastUtc = pacing.LastUtc
+                }).ToList()
+            };
+
+        private void SyncActiveRecovery(TuneInRefreshCheckpoint checkpoint)
+        {
+            if (activeDebtId == null) return;
+            var debt = checkpoint?.RecoveryDebts.FirstOrDefault(item => item.Id == activeDebtId)
+                ?? throw new InvalidOperationException("The active TuneIn recovery debt is missing.");
+            debt.Recovery = CopyRecovery(activeRecovery);
+        }
+
+        private void WriteActiveRecovery()
+        {
+            activeRecovery.Revision = checked(activeRecovery.Revision + 1);
+            store.WriteRecovery(activeRecovery);
+            if (activeDebtId == null) return;
+            var checkpoint = store.Read();
+            SyncActiveRecovery(checkpoint);
+            checkpoint.RecoveryDebts.First(debt => debt.Id == activeDebtId).PreviousRecovery = null;
+            store.Write(checkpoint);
+        }
+
+        private static void SyncLegacyDirty(TuneInRefreshCheckpoint checkpoint)
+        {
+            var debt = checkpoint.RecoveryDebts.FirstOrDefault();
+            checkpoint.DirtyCategory = debt?.Category;
+            checkpoint.DirtyImportWasScoped = debt?.ImportWasScoped == true;
+            checkpoint.DirtyDiscoveryPreview = debt?.DiscoveryPreview == true;
         }
 
         internal TuneInRefreshStatus Cancel()
@@ -543,7 +760,6 @@ namespace MediaBrowser.Plugins.TuneIn
             lock (gate)
             {
                 if (work == null || work.IsCompleted) return Status();
-                store.ClearRecovery();
                 queue.Clear();
                 cancellation.Cancel();
                 status.Phase = "Cancelling and draining";
@@ -551,8 +767,11 @@ namespace MediaBrowser.Plugins.TuneIn
             }
         }
 
-        internal TuneInCleanupStationSearch SearchCleanupStations(string name) =>
-            libraryCleanup.SearchStations(directory.Snapshot(), name);
+        internal TuneInCleanupStationSearch SearchCleanupStations(string name)
+        {
+            EnsureIdentityAvailable();
+            return libraryCleanup.SearchStations(directory.Snapshot(), name);
+        }
 
         internal TuneInCleanupPreview PreviewCleanup(string category = null, string stationReference = null)
         {
@@ -592,6 +811,11 @@ namespace MediaBrowser.Plugins.TuneIn
                 EnsureCleanupAvailable();
                 if (cleanupPlan == null || token != cleanupToken || clock() >= cleanupExpires)
                     throw new InvalidOperationException("The TuneIn cleanup preview is no longer current. Preview again.");
+                var checkpoint = store.MigrateLegacyRecovery();
+                if (checkpoint?.ConfigurationChangePending == true && checkpoint.ConfigurationKey != directory.Snapshot().Key
+                    || checkpoint?.RecoveryDebts.Count > 0 || checkpoint?.UnassociatedLegacyRecovery != null
+                    || store.ReadRecovery() != null)
+                    throw new InvalidOperationException("Resolve outstanding TuneIn recovery before cleanup.");
                 var plan = cleanupPlan;
                 lockSettings?.Invoke();
                 cleanupPlan = null;
@@ -729,10 +953,17 @@ namespace MediaBrowser.Plugins.TuneIn
 
         private void EnsureCleanupAvailable()
         {
+            EnsureIdentityAvailable();
             if (disposed || libraryCleanup == null) throw new InvalidOperationException("TuneIn cleanup is unavailable.");
             EnsureNoCleanup();
             if (work != null && !work.IsCompleted)
                 throw new InvalidOperationException("TuneIn cleanup cannot run while refresh work is active or draining.");
+        }
+
+        private void EnsureIdentityAvailable()
+        {
+            if (directory.IdentityStateUnavailable)
+                throw new InvalidOperationException("TuneIn refresh state is unreadable. Preserve the state files and restore a matching backup before restarting Emby.");
         }
 
         internal void EnsureNoCleanup()
@@ -766,6 +997,37 @@ namespace MediaBrowser.Plugins.TuneIn
                     finally { lock (gate) maintenanceActive = false; }
                 });
             }
+        }
+
+        internal async Task<string[]> RefreshArtwork(string[] categories)
+        {
+            if (categories == null || categories.Length == 0)
+                throw new ArgumentException("Choose at least one enabled TuneIn category.", nameof(categories));
+
+            var snapshot = directory.Snapshot();
+            var requested = new HashSet<string>(categories, StringComparer.Ordinal);
+            if (requested.Count != categories.Length
+                || requested.Any(category => !ConfigurationSnapshot.CategoryKeys.Contains(category)
+                    || !snapshot.Enabled(category)))
+                throw new ArgumentException("Choose only unique, enabled TuneIn categories.", nameof(categories));
+            if (updateArtwork == null)
+                throw new InvalidOperationException("TuneIn artwork updates are unavailable.");
+
+            var selected = ConfigurationSnapshot.CategoryKeys.Where(requested.Contains).ToArray();
+            await RunMaintenance(async () =>
+            {
+                var current = directory.Snapshot();
+                if (current.Key != snapshot.Key)
+                    throw new InvalidOperationException("TuneIn settings changed before artwork could be applied.");
+                var channel = getChannel() ?? throw new InvalidOperationException("The TuneIn channel is not registered.");
+                foreach (var category in selected)
+                {
+                    var root = channel.GetCategoryRoot(current, category);
+                    updateArtwork(channel, root.Id, CancellationToken.None);
+                }
+                await Task.CompletedTask.ConfigureAwait(false);
+            }).ConfigureAwait(false);
+            return selected;
         }
 
         internal T SetSettingsLock<T>(Func<T> update)
@@ -823,16 +1085,83 @@ namespace MediaBrowser.Plugins.TuneIn
                 EnsureNoCleanup();
                 if (work != null && !work.IsCompleted)
                     throw new InvalidOperationException("TuneIn settings cannot change while refresh work is active or draining.");
+                EnsureIdentityAvailable();
                 cleanupPlan = null;
                 var previous = directory.Snapshot();
-                var checkpoint = store.Read();
+                var checkpoint = store.MigrateLegacyRecovery();
+                var existingMismatch = checkpoint != null && checkpoint.ConfigurationKey != previous.Key
+                    && (checkpoint.ConfigurationChangePending || checkpoint.RecoveryDebts.Count > 0
+                        || checkpoint.UnassociatedLegacyRecovery != null);
+                var recovery = store.ReadRecovery();
+                var associated = recovery != null
+                    && (checkpoint?.RecoveryDebts.Any(debt => SameRecovery(debt.Recovery, recovery)) == true
+                        || SameRecovery(checkpoint?.UnassociatedLegacyRecovery, recovery));
+                // With no debt and only discovery records, nothing was imported, so a scope change may retire them.
+                var nothingImported = !existingMismatch
+                    && (checkpoint == null || checkpoint.DirtyCategory == null && checkpoint.RecoveryDebts.Count == 0
+                        && (checkpoint.UnassociatedLegacyRecovery == null
+                            || HoldsNoImportState(checkpoint.UnassociatedLegacyRecovery)));
+                var discoveryOnly = nothingImported && recovery != null && !associated && HoldsNoImportState(recovery);
+                if (!existingMismatch && recovery != null && !associated && !discoveryOnly)
+                    throw new InvalidOperationException("TuneIn recovery information is not safely associated with a saved import; settings cannot be changed.");
+                if (!existingMismatch && checkpoint?.ConfigurationKey == previous.Key)
+                {
+                    checkpoint.ConfigurationChangePending = true;
+                    store.Write(checkpoint);
+                    directory.SetItemKeys(checkpoint.ConfigurationKey,
+                        checkpoint.CategoryIdentities.ToDictionary(identity => identity.Category, identity => identity.Key, StringComparer.Ordinal),
+                        blocked: true);
+                }
                 update();
                 var current = directory.Snapshot();
                 statusConfiguration = current;
                 pendingImport = null;
-                store.ClearRecovery();
+                if (nothingImported && current.Key != previous.Key)
+                {
+                    var setAside = checkpoint?.UnassociatedLegacyRecovery;
+                    var retired = new[] { setAside, discoveryOnly ? recovery : null }
+                        .Where(record => record != null).ToArray();
+                    foreach (var record in retired) store.RetireRecovery(record);
+                    if (retired.Length != 0)
+                        logger?.Info("TuneIn settings changed after an unfinished discovery that imported nothing; "
+                            + "{0} recovery record(s) were retired and kept beside the refresh state.", retired.Length);
+                    if (setAside != null)
+                    {
+                        store.ClearRecovery();
+                        checkpoint.UnassociatedLegacyRecovery = null;
+                        store.Write(checkpoint);
+                    }
+                }
+                var preserveRecoveryConfiguration = existingMismatch || current.Key != previous.Key && checkpoint != null
+                    && (checkpoint.UnassociatedLegacyRecovery != null || checkpoint.RecoveryDebts.Count > 0);
+                if (preserveRecoveryConfiguration)
+                {
+                    if (current.Key == checkpoint.ConfigurationKey && checkpoint.ConfigurationChangePending)
+                    {
+                        checkpoint.ConfigurationChangePending = false;
+                        store.Write(checkpoint);
+                    }
+                    directory.RestoreItemKeys(checkpoint);
+                    current = directory.Snapshot();
+                    statusConfiguration = current;
+                    categoryStateKey = null;
+                    LoadCategoryStates(current);
+                    status = new TuneInRefreshStatus();
+                    recoveryId = Guid.NewGuid().ToString("N");
+                    failureLog = null;
+                    committed = new CommittedCatalogue(null, new Dictionary<string, ChannelItemResult>(StringComparer.Ordinal));
+                    return;
+                }
+                // An unchanged scope keeps its unfinished discovery resumable.
+                if (!(discoveryOnly && current.Key == previous.Key)) store.ClearRecovery();
                 if (current.Key == previous.Key)
                 {
+                    if (checkpoint?.ConfigurationChangePending == true)
+                    {
+                        checkpoint.ConfigurationChangePending = false;
+                        store.Write(checkpoint);
+                        directory.RestoreItemKeys(checkpoint);
+                    }
                     if (current.Value.IncludeMusicSubgenres != previous.Value.IncludeMusicSubgenres)
                     {
                         categoryStateKey = null;
@@ -842,14 +1171,31 @@ namespace MediaBrowser.Plugins.TuneIn
                 }
                 if (checkpoint?.ConfigurationKey == previous.Key)
                 {
-                    var retained = checkpoint.Categories.Where(category => current.Enabled(category.Category)
-                        && (category.Category != "presets" || previous.Value.Username == current.Value.Username)
-                        && (category.Category != "local" || previous.LocalSource != "coordinates"
-                            && current.LocalSource != "coordinates"
-                            || previous.CategoryScopeKey("local") == current.CategoryScopeKey("local"))).ToList();
-                    foreach (var category in retained)
+                    var itemKeys = checkpoint.CategoryIdentities.ToDictionary(identity => identity.Category,
+                        identity => identity.Key, StringComparer.Ordinal);
+                    foreach (var category in checkpoint.Categories)
+                        if (!itemKeys.ContainsKey(category.Category)) itemKeys.Add(category.Category, previous.Key);
+                    previous.WithItemKeys(itemKeys);
+                    var retained = new List<TuneInCategorySnapshot>();
+                    var needsImport = new HashSet<string>(checkpoint.NeedsImportCategories, StringComparer.Ordinal);
+                    var removedCategory = false;
+                    foreach (var category in checkpoint.Categories)
                     {
-                        // Authenticate old entries, filter removed scopes, and re-sign the retained memberships.
+                        var name = category.Category;
+                        if (!current.Enabled(name) || name == "presets" && previous.Value.Username != current.Value.Username
+                            || name == "local" && (previous.LocalSource == "coordinates" || current.LocalSource == "coordinates")
+                                && previous.CategoryScopeKey(name) != current.CategoryScopeKey(name))
+                        {
+                            removedCategory = true;
+                            continue;
+                        }
+                        if (previous.CategoryScopeKey(name) == current.CategoryScopeKey(name))
+                        {
+                            retained.Add(category);
+                            continue;
+                        }
+                        itemKeys[name] = current.CategoryScopeKey(name);
+                        current.WithItemKeys(itemKeys);
                         var sign = directory.CategoryRebinder(previous, current, category.Category, filterSelections: true);
                         var rebound = new Dictionary<string, string>(StringComparer.Ordinal);
                         string Rebind(string id)
@@ -867,7 +1213,16 @@ namespace MediaBrowser.Plugins.TuneIn
                             foreach (var item in folder.Items) item.Id = Rebind(item.Id);
                         }
                         category.Fingerprint = TuneInStagedImport.Fingerprint(category.Folders);
+                        needsImport.Add(name);
+                        retained.Add(category);
                     }
+                    foreach (var category in current.Categories.Where(name => !retained.Any(saved => saved.Category == name)))
+                    {
+                        itemKeys[category] = current.CategoryScopeKey(category);
+                        needsImport.Add(category);
+                    }
+                    itemKeys = itemKeys.Where(pair => current.Enabled(pair.Key))
+                        .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
                     checkpoint.Categories = retained;
                     checkpoint.CleanedCategories.RemoveAll(category => !current.Enabled(category));
                     checkpoint.PendingCategories = current.Categories.Where(category =>
@@ -875,8 +1230,15 @@ namespace MediaBrowser.Plugins.TuneIn
                         checkpoint.DirtyCategory != category &&
                         (!previous.Enabled(category) || checkpoint.PendingCategories.Contains(category))).ToList();
                     checkpoint.ConfigurationKey = current.Key;
-                    checkpoint.NeedsImport = true;
+                    checkpoint.CategoryIdentities = itemKeys.Select(pair => new TuneInCategoryIdentity
+                        { Category = pair.Key, Key = pair.Value }).ToList();
+                    checkpoint.NeedsImportCategories = current.Categories.Where(needsImport.Contains).ToList();
+                    checkpoint.NeedsImport = checkpoint.NeedsImport || removedCategory;
+                    checkpoint.ConfigurationChangePending = false;
                     store.Write(checkpoint);
+                    directory.RestoreItemKeys(checkpoint);
+                    current = directory.Snapshot();
+                    statusConfiguration = current;
                 }
                 else store.Clear();
                 categoryStateKey = null;
@@ -885,6 +1247,16 @@ namespace MediaBrowser.Plugins.TuneIn
                 recoveryId = Guid.NewGuid().ToString("N");
                 failureLog = null;
                 committed = new CommittedCatalogue(null, new Dictionary<string, ChannelItemResult>(StringComparer.Ordinal));
+            }
+            catch
+            {
+                var identityError = directory.LoadItemKeys(store);
+                if (identityError != null)
+                    logger?.Error("TuneIn refresh identity state could not be read ({0}); preserving state and blocking catalog operations.", identityError.GetType().Name);
+                statusConfiguration = directory.Snapshot();
+                categoryStateKey = null;
+                LoadCategoryStates(statusConfiguration);
+                throw;
             }
             finally { Monitor.Exit(gate); }
         }
@@ -935,6 +1307,17 @@ namespace MediaBrowser.Plugins.TuneIn
                 scheduleWaitingForRecovery = false;
                 if (work != null && !work.IsCompleted || !scheduled.Values.Any(slot => slot.DueUtc <= now)) return;
                 LoadCategoryStates(snapshot);
+                if (recoveryConfigurationMismatch)
+                {
+                    scheduleWaitingForRecovery = true;
+                    return;
+                }
+                var checkpoint = store.MigrateLegacyRecovery();
+                if (checkpoint?.ConfigurationKey == snapshot.Key)
+                {
+                    recoveryDebts = checkpoint.RecoveryDebts.ToList();
+                    hasUnassociatedRecovery = HasUnreconciledSetAside(checkpoint);
+                }
                 var recovery = store.ReadRecovery();
                 if ((dirtyCategory != null || recovery != null) && !hasCompleteBaseline)
                 {
@@ -949,14 +1332,32 @@ namespace MediaBrowser.Plugins.TuneIn
                     SaveSchedules();
                     return;
                 }
-                var due = scheduled.Where(entry => entry.Value.DueUtc <= now &&
-                        (dirtyCategory == null || dirtyCategory == entry.Key) &&
-                        (recovery == null || recovery.ConfigurationKey == snapshot.Key
+                var independent = allowScopedImport && checkpoint?.ConfigurationKey == snapshot.Key
+                    && checkpoint.ChannelImportVersion == ChannelImportVersion && !checkpoint.NeedsImport
+                    && checkpoint.PendingCategories.Count == 0
+                    && checkpoint.Categories.Count == snapshot.Categories.Count()
+                    && recoveryDebts.Count > 0 && !hasUnassociatedRecovery
+                    && recoveryDebts.All(debt => debt.ImportWasScoped)
+                    && (recovery == null || RecoveryIsRecorded(checkpoint, recovery));
+                if (independent)
+                {
+                    var channel = getChannel();
+                    independent = channel != null && checkpoint.Categories.All(category => snapshot.Enabled(category.Category)
+                        && channel.GetCategoryRoot(snapshot, category.Category).Id == category.RootId);
+                }
+                var due = scheduled.Where(entry => entry.Value.DueUtc <= now && !hasUnassociatedRecovery
+                        && (!recoveryDebts.Any(debt => debt.ImportWasScoped)
+                            || independent && !checkpoint.CleanedCategories.Contains(entry.Key)) &&
+                        (dirtyCategory == null || independent && !checkpoint.CleanedCategories.Contains(entry.Key)
+                            || dirtyCategory == entry.Key) &&
+                        (recovery == null || independent && !checkpoint.CleanedCategories.Contains(entry.Key)
+                            || recovery.ConfigurationKey == snapshot.Key
                             && recovery.RequestedCategory == entry.Key && recovery.Retries < InterruptionRetryLimit))
-                    .OrderBy(entry => entry.Value.DueUtc).ThenBy(entry => entry.Key, StringComparer.Ordinal).FirstOrDefault();
+                    .OrderBy(entry => recoveryDebts.Any(debt => debt.Category == entry.Key) ? 0 : 1)
+                    .ThenBy(entry => entry.Value.DueUtc).ThenBy(entry => entry.Key, StringComparer.Ordinal).FirstOrDefault();
                 if (due.Key == null)
                 {
-                    scheduleWaitingForRecovery = dirtyCategory != null || recovery != null;
+                    scheduleWaitingForRecovery = dirtyCategory != null || recovery != null || hasUnassociatedRecovery;
                     return;
                 }
                 pendingImport = null;
@@ -1078,21 +1479,42 @@ namespace MediaBrowser.Plugins.TuneIn
             hasSuccessfulCategoryRefresh = false;
             dirtyCategory = null;
             dirtyImportWasScoped = false;
+            recoveryDebts.Clear();
+            hasUnassociatedRecovery = false;
+            recoveryConfigurationMismatch = false;
+            configurationChangeInterrupted = false;
             categoryStateKey = snapshot.Key;
             try
             {
                 var checkpoint = store.Read();
-                if (checkpoint?.ConfigurationKey != snapshot.Key) return;
+                hasUnassociatedRecovery = HasUnassociatedRecovery(checkpoint, store.ReadRecovery());
+                if (checkpoint == null) return;
+                if (checkpoint.ConfigurationKey != snapshot.Key)
+                {
+                    if (checkpoint.ConfigurationChangePending || checkpoint.DirtyCategory != null || checkpoint.RecoveryDebts.Count > 0
+                        || checkpoint.UnassociatedLegacyRecovery != null)
+                    {
+                        dirtyCategory = checkpoint.DirtyCategory;
+                        dirtyImportWasScoped = checkpoint.DirtyImportWasScoped;
+                        recoveryDebts = checkpoint.RecoveryDebts.ToList();
+                        recoveryConfigurationMismatch = true;
+                        configurationChangeInterrupted = checkpoint.ConfigurationChangePending;
+                    }
+                    return;
+                }
                 hasCompleteBaseline = HasCompleteBaseline(checkpoint);
                 hasSuccessfulCategoryRefresh = checkpoint.SuccessfulCategories.Any(snapshot.Enabled);
                 dirtyCategory = checkpoint.DirtyCategory;
                 dirtyImportWasScoped = checkpoint.DirtyImportWasScoped;
+                recoveryDebts = checkpoint.RecoveryDebts.ToList();
                 foreach (var category in checkpoint.Categories)
                 {
                     categoryStates[category.Category] = category.DiscoveryPartial ? "Partial (applied)"
                         : category.DiscoveryLimitReason != null ? "Limited (imported)" : "Imported";
                     if (category.Category == "music" && MusicSubgenresNeedRefresh(snapshot, category))
                         categoryStates[category.Category] = "Needs refresh (music subgenre setting changed)";
+                    if (checkpoint.NeedsImportCategories.Contains(category.Category))
+                        categoryStates[category.Category] = "Needs refresh (category settings changed)";
                     categoryLimitReasons[category.Category] = category.DiscoveryLimitReason;
                     categoryLimits[category.Category] = category.DiscoveryLimits;
                     if (category.StationCounts != null)
@@ -1122,7 +1544,9 @@ namespace MediaBrowser.Plugins.TuneIn
         private TuneInStationCounts CountsForStatus(string category, TuneInStationCounts counts)
         {
             var copy = counts.Copy();
-            if (dirtyCategory != null && (!dirtyImportWasScoped || category == dirtyCategory))
+            if (hasUnassociatedRecovery
+                || recoveryDebts.Any(debt => !debt.ImportWasScoped || debt.Category == category)
+                || recoveryDebts.Count == 0 && dirtyCategory != null && (!dirtyImportWasScoped || category == dirtyCategory))
             {
                 copy.EmbyCountError = "Import needs reconciliation";
                 copy.NotInLatestDiscovery = null;
@@ -1273,9 +1697,12 @@ namespace MediaBrowser.Plugins.TuneIn
             var retryInterrupted = false;
             string stoppedPhase = null;
             Exception failure = null;
+            int? recoveredHttpStatus = null;
             lock (gate) { inventoryIds.Clear(); discoveryIds.Clear(); }
             var discoveryTime = new Stopwatch();
             var importTime = new Stopwatch();
+            var overlapTime = TimeSpan.Zero;
+            var overlapTokens = new List<CancellationTokenSource>();
             DateTime discoveryStarted = default, nextCheckpoint = default;
             var savedPageCount = 0;
             string savedDiscoveryCategory = null;
@@ -1320,7 +1747,7 @@ namespace MediaBrowser.Plugins.TuneIn
                         && (snapshot.Value.MaxStationCount < PluginConfiguration.MinMaxStationCount
                             || snapshot.Value.MaxStationCount > PluginConfiguration.MaxMaxStationCount))
                     {
-                        Update(() => status.Phase = "Correct Max Station Count to blank or a value from 5 to 10000 before refreshing");
+                        Update(() => status.Phase = "Correct Max Station Count to blank or a value from 5 to 100000 before refreshing");
                         throw new InvalidOperationException(status.Phase);
                     }
                     if (snapshot.Value.MaximumConsecutiveRateLimitRetries < 0 || snapshot.Value.MaximumConsecutiveRateLimitRetries > 10)
@@ -1352,6 +1779,9 @@ namespace MediaBrowser.Plugins.TuneIn
                     var compatible = checkpoint != null && checkpoint.ConfigurationKey == snapshot.Key;
                     if (!compatible)
                     {
+                        if (checkpoint?.ConfigurationChangePending == true || checkpoint?.RecoveryDebts.Count > 0
+                            || checkpoint?.UnassociatedLegacyRecovery != null)
+                            throw new InvalidOperationException("TuneIn recovery state belongs to a different configuration and cannot be discarded.");
                         checkpoint = new TuneInRefreshCheckpoint
                         {
                             ConfigurationKey = snapshot.Key,
@@ -1367,6 +1797,8 @@ namespace MediaBrowser.Plugins.TuneIn
                         {
                             dirtyCategory = checkpoint.DirtyCategory;
                             dirtyImportWasScoped = checkpoint.DirtyImportWasScoped;
+                            recoveryDebts = checkpoint.RecoveryDebts.ToList();
+                            hasUnassociatedRecovery = HasUnreconciledSetAside(checkpoint);
                             status.Resumed = checkpoint.DirtyCategory != null;
                             status.ImportMayHavePartiallyApplied = checkpoint.DirtyCategory != null;
                         }
@@ -1391,7 +1823,6 @@ namespace MediaBrowser.Plugins.TuneIn
                     {
                         lock (gate)
                         {
-                            store.ClearRecovery();
                             status.State = "BaselineRequired";
                             status.Phase = "Select Refresh all enabled categories to build the catalog baseline first";
                         }
@@ -1415,8 +1846,11 @@ namespace MediaBrowser.Plugins.TuneIn
                     }
                     var mayScope = allowScopedImport && compatible && !needsRebuild
                         && !checkpoint.NeedsImport && checkpoint.PendingCategories.Count == 0
+                        && !enabled.Any(category => category != requestedCategory && requestedCategory != null
+                            && checkpoint.NeedsImportCategories.Contains(category))
                         && (dirtyAtStart == null || checkpoint.DirtyImportWasScoped
-                            && (requestedCategory == null || dirtyAtStart == requestedCategory))
+                            && (requestedCategory == null || dirtyAtStart == requestedCategory
+                                || checkpoint.RecoveryDebts.All(debt => debt.ImportWasScoped)))
                         && checkpoint.Categories.Count == roots.Length
                         && enabled.Select((category, index) => listings.TryGetValue(category, out var saved)
                             && saved.RootId == roots[index].Id).All(matches => matches);
@@ -1516,15 +1950,20 @@ namespace MediaBrowser.Plugins.TuneIn
                         foreach (var category in categories)
                             ReadEmbyStationCount(snapshot, channel, category, roots[Array.IndexOf(enabled, category)].Id, linked.Token);
                         var importRequired = categories.Length != 0 && (needsRebuild || dirtyAtStart != null || checkpoint.NeedsImport
-                            || categories.Any(checkpoint.CleanedCategories.Contains));
+                            || categories.Any(checkpoint.CleanedCategories.Contains)
+                            || categories.Any(checkpoint.NeedsImportCategories.Contains));
                         var changed = new HashSet<string>(StringComparer.Ordinal);
                         var cannotApply = false;
                         bool IsForwardPage(string parent, string child) => TuneInBrowsing.IsForwardPage(snapshot,
                             directory.Resolve(snapshot, parent), directory.Resolve(snapshot, child));
                         discovering = true;
                         discoveryTime.Start();
-                        foreach (var category in categories)
+                        TuneInStagedImport prefetched = null;
+                        string prefetchedCategory = null;
+                        int prefetchedRequestsBefore = 0;
+                        for (var categoryIndex = 0; categoryIndex < categories.Length; categoryIndex++)
                         {
+                            var category = categories[categoryIndex];
                             linked.Token.ThrowIfCancellationRequested();
                             directory.CheckCurrent(snapshot, linked.Token);
                             currentCategory = category;
@@ -1532,7 +1971,8 @@ namespace MediaBrowser.Plugins.TuneIn
                             var reconcileScoped = !mayScope && allowScopedImport
                                 && checkpoint.DirtyDiscoveryPreview && checkpoint.DirtyCategory == category;
                             int requestsBefore;
-                            lock (gate) requestsBefore = status.RequestsCompleted + status.CacheHits;
+                            lock (gate) requestsBefore = prefetchedCategory == category
+                                ? prefetchedRequestsBefore : status.RequestsCompleted + status.CacheHits;
                             Update(() =>
                             {
                                 status.Category = category;
@@ -1577,7 +2017,8 @@ namespace MediaBrowser.Plugins.TuneIn
                                 if (checkpoint.CleanedCategories.Contains(category)) saved = null;
                                 else saved = channel.ReadCategorySnapshot(snapshot, category, linked.Token, saved) ?? saved;
                                 var candidate = discovery.CreateDiscoveryPreview(category, saved,
-                                    id => directory.MembershipKey(snapshot, id));
+                                    id => directory.MembershipKey(snapshot, id),
+                                    id => directory.Resolve(snapshot, id).Name);
                                 candidate.LibraryLanguage = snapshot.Value.LibraryLanguage ?? "en";
                                 candidate.UseCommittedBrowsing = saved?.UseCommittedBrowsing == true;
                                 if (category == "music") candidate.MusicSubgenres = saved?.MusicSubgenres;
@@ -1586,34 +2027,39 @@ namespace MediaBrowser.Plugins.TuneIn
                                 pacing.Passes++;
                                 pacing.Entries = entries;
                                 pacing.LastUtc = clock();
-                                lock (gate) store.WriteRecovery(activeRecovery);
+                                lock (gate) WriteActiveRecovery();
                                 discoveryTime.Stop();
                                 await ApplyImport(root.Id, category, discoveryPreview: true).ConfigureAwait(false);
+                                Update(() => status.Phase = "Discovering");
                                 previewedCategories.Add(category);
                                 pacing.LastUtc = clock();
                                 lock (gate)
                                 {
                                     activeRecovery.Phase = "discovery";
-                                    store.WriteRecovery(activeRecovery);
+                                    WriteActiveRecovery();
                                 }
-                                var remaining = discoveryDeadline - discoveryTime.Elapsed;
+                                var remaining = discoveryDeadline - discoveryTime.Elapsed - overlapTime;
                                 if (remaining <= TimeSpan.Zero) throw new TimeoutException("TuneIn discovery deadline reached.");
                                 timeout.CancelAfter(remaining);
                                 discoveryTime.Start();
                                 discovering = true;
                             }
-                            var staged = await TuneInStagedImport.DiscoverAsync(channel, root, session, linked.Token,
-                                (folder, catalogue, strict, token) => getItems(channel, folder, catalogue, strict, token),
-                                null,
-                                () => directory.CheckCurrent(snapshot, linked.Token), IsForwardPage,
-                                stations =>
-                                {
-                                    Update(() => status.LastProgressUtc = clock());
-                                    if (SaveDiscovery(linked.Token, stations - checkpointStations >= 3000))
-                                        checkpointStations = stations;
-                                }, snapshot.Value.MaxStationCount, snapshot.Value.TraversalDepthLimit,
-                                id => directory.Resolve(snapshot, id).StationId,
-                                snapshot.Value.EnableDiscoveryProgressiveImport ? Preview : (Func<TuneInStagedImport, int, Task>)null).ConfigureAwait(false);
+                            var staged = prefetchedCategory == category ? prefetched : null;
+                            prefetched = null;
+                            prefetchedCategory = null;
+                            if (staged == null)
+                                staged = await TuneInStagedImport.DiscoverAsync(channel, root, session, linked.Token,
+                                    (folder, catalogue, strict, token) => getItems(channel, folder, catalogue, strict, token),
+                                    null,
+                                    () => directory.CheckCurrent(snapshot, linked.Token), IsForwardPage,
+                                    stations =>
+                                    {
+                                        Update(() => status.LastProgressUtc = clock());
+                                        if (SaveDiscovery(linked.Token, stations - checkpointStations >= 3000))
+                                            checkpointStations = stations;
+                                    }, snapshot.Value.MaxStationCount, snapshot.Value.TraversalDepthLimit,
+                                    id => directory.Resolve(snapshot, id).StationId,
+                                    snapshot.Value.EnableDiscoveryProgressiveImport ? Preview : (Func<TuneInStagedImport, int, Task>)null).ConfigureAwait(false);
                             directory.CheckCurrent(snapshot, linked.Token);
                             lock (gate)
                                 if (status.RequestsCompleted + status.CacheHits == requestsBefore)
@@ -1673,7 +2119,8 @@ namespace MediaBrowser.Plugins.TuneIn
                             }
                             var categorySnapshot = staged.MergeRetainedCategory(category, previous,
                                 id => directory.MembershipKey(snapshot, id),
-                                allowExclusions || category == "music" && !importRequired);
+                                allowExclusions || category == "music" && !importRequired,
+                                id => directory.Resolve(snapshot, id).Name);
                             if (categorySnapshot == null)
                             {
                                 Update(() => categoryStates[category] = "Incomplete (catalog links skipped)");
@@ -1716,13 +2163,14 @@ namespace MediaBrowser.Plugins.TuneIn
                                 {
                                     discoveryTime.Stop();
                                     await ApplyImport(categorySnapshot.RootId, category, interimFinal: true).ConfigureAwait(false);
+                                    Update(() => status.Phase = "Discovering");
                                     progressivelyApplied.Add(category);
                                     lock (gate)
                                     {
                                         activeRecovery.Phase = "discovery";
-                                        store.WriteRecovery(activeRecovery);
+                                        WriteActiveRecovery();
                                     }
-                                    var remaining = discoveryDeadline - discoveryTime.Elapsed;
+                                    var remaining = discoveryDeadline - discoveryTime.Elapsed - overlapTime;
                                     if (remaining <= TimeSpan.Zero) throw new TimeoutException("TuneIn discovery deadline reached.");
                                     timeout.CancelAfter(remaining);
                                     discoveryTime.Start();
@@ -1737,19 +2185,107 @@ namespace MediaBrowser.Plugins.TuneIn
                                 status.Progress = 99d * completed.Count / categories.Length;
                             });
                             if ((progressive || previewedCategories.Contains(category) || reconcileScoped)
-                                && (changed.Contains(category) || checkpoint.DirtyCategory == category
+                                && (changed.Contains(category) || checkpoint.NeedsImportCategories.Contains(category)
+                                    || checkpoint.DirtyCategory == category
                                     || checkpoint.CleanedCategories.Contains(category)))
                             {
                                 discoveryTime.Stop();
-                                await ApplyImport(categorySnapshot.RootId, progressiveCategory: category,
-                                    interimFinal: previewedCategories.Contains(category) || reconcileScoped).ConfigureAwait(false);
-                                progressivelyApplied.Add(category);
-                                lock (gate)
+                                var overlap = snapshot.Value.EnableOverlappedCategoryDiscovery && progressive
+                                    && HasCompleteBaseline(checkpoint)
+                                    && !snapshot.Value.EnableDiscoveryProgressiveImport
+                                    && dirtyAtStart == null && !activeRecoveryWasResumed
+                                    && checkpoint.RecoveryDebts.Count == 0 && checkpoint.UnassociatedLegacyRecovery == null
+                                    && !hasUnassociatedRecovery && categorySnapshot.DiscoveryLimitReason == null
+                                    && categoryIndex + 1 < categories.Length;
+                                if (overlap)
                                 {
-                                    activeRecovery.Phase = "discovery";
-                                    store.WriteRecovery(activeRecovery);
+                                    var nextCategory = categories[categoryIndex + 1];
+                                    var nextRoot = roots[Array.IndexOf(enabled, nextCategory)];
+                                    var prefetchRemaining = discoveryDeadline - discoveryTime.Elapsed - overlapTime;
+                                    if (prefetchRemaining <= TimeSpan.Zero) throw new TimeoutException("TuneIn discovery deadline reached.");
+                                    var overlapCancellation = CancellationTokenSource.CreateLinkedTokenSource(serverToken);
+                                    overlapTokens.Add(overlapCancellation);
+                                    overlapCancellation.CancelAfter(prefetchRemaining);
+                                    lock (gate) prefetchedRequestsBefore = status.RequestsCompleted + status.CacheHits;
+                                    var overlapTimer = Stopwatch.StartNew();
+                                    async Task<TuneInStagedImport> DiscoverNext()
+                                    {
+                                        try
+                                        {
+                                            var result = await session.ReadPrefetchAsync(() => TuneInStagedImport.DiscoverAsync(channel, nextRoot, session, overlapCancellation.Token,
+                                                (folder, catalogue, strict, token) => getItems(channel, folder, catalogue, strict, token),
+                                                null, () => directory.CheckCurrent(snapshot, overlapCancellation.Token), IsForwardPage,
+                                                checkpoint: _ => Update(() => status.LastProgressUtc = clock()),
+                                                maxStationCount: snapshot.Value.MaxStationCount,
+                                                traversalDepthLimit: snapshot.Value.TraversalDepthLimit,
+                                                stationId: id => directory.Resolve(snapshot, id).StationId,
+                                                maxEstimatedBytes: OverlapDiscoveryBudget)).ConfigureAwait(false);
+                                            overlapCancellation.Token.ThrowIfCancellationRequested();
+                                            overlapCancellation.CancelAfter(Timeout.InfiniteTimeSpan);
+                                            return result;
+                                        }
+                                        finally { overlapTimer.Stop(); }
+                                    }
+                                    var nextDiscovery = DiscoverNext();
+                                    try
+                                    {
+                                        await ApplyImport(categorySnapshot.RootId, progressiveCategory: category,
+                                            interimFinal: previewedCategories.Contains(category) || reconcileScoped).ConfigureAwait(false);
+                                        progressivelyApplied.Add(category);
+                                        lock (gate)
+                                        {
+                                            activeRecovery.Phase = "discovery";
+                                            WriteActiveRecovery();
+                                        }
+                                    }
+                                    catch
+                                    {
+                                        overlapCancellation.Cancel();
+                                        try { await nextDiscovery.ConfigureAwait(false); }
+                                        catch (OperationCanceledException) when (overlapCancellation.IsCancellationRequested) { }
+                                        catch (Exception error)
+                                        {
+                                            logger?.Warn("TuneIn overlapping discovery stopped while the import failed ({0}).", error.GetType().Name);
+                                        }
+                                        overlapTime += overlapTimer.Elapsed;
+                                        throw;
+                                    }
+                                    currentCategory = nextCategory;
+                                    Update(() => { status.Category = nextCategory; status.Phase = "Discovering"; });
+                                    discovering = true;
+                                    try
+                                    {
+                                        prefetched = await nextDiscovery.ConfigureAwait(false);
+                                    }
+                                    catch (TuneInPrefetchCapacityException)
+                                    {
+                                        logger?.Info("TuneIn overlapping discovery exceeded its memory budget; continuing serially.");
+                                    }
+                                    catch (TuneInPrefetchSkippedLinkException)
+                                    {
+                                        logger?.Info("TuneIn overlapping discovery encountered a skipped link; continuing serially.");
+                                    }
+                                    catch (OperationCanceledException) when (!serverToken.IsCancellationRequested
+                                        && overlapCancellation.IsCancellationRequested)
+                                    {
+                                        throw new TimeoutException("TuneIn discovery deadline reached.");
+                                    }
+                                    finally { overlapTime += overlapTimer.Elapsed; }
+                                    prefetchedCategory = nextCategory;
                                 }
-                                var remaining = discoveryDeadline - discoveryTime.Elapsed;
+                                else
+                                {
+                                    await ApplyImport(categorySnapshot.RootId, progressiveCategory: category,
+                                        interimFinal: previewedCategories.Contains(category) || reconcileScoped).ConfigureAwait(false);
+                                    progressivelyApplied.Add(category);
+                                    lock (gate)
+                                    {
+                                        activeRecovery.Phase = "discovery";
+                                        WriteActiveRecovery();
+                                    }
+                                }
+                                Update(() => status.Phase = "Discovering");
+                                var remaining = discoveryDeadline - discoveryTime.Elapsed - overlapTime;
                                 if (remaining <= TimeSpan.Zero) throw new TimeoutException("TuneIn discovery deadline reached.");
                                 timeout.CancelAfter(remaining);
                                 discoveryTime.Start();
@@ -1796,6 +2332,7 @@ namespace MediaBrowser.Plugins.TuneIn
                         var importedListings = importedCategories.Select(category => listings[category]).ToArray();
                         var appliedCategories = restriction == null ? importedCategories : new[] { progressiveCategory ?? requestedCategory };
                         var appliedRoots = restriction == null ? importedRoots : importedRoots.Where(root => root.Id == restriction);
+                        string importDebtId = null;
                         lock (gate)
                             foreach (var category in appliedCategories) storedLibraryVerification.Remove(category);
                         currentCategory = progressiveCategory ?? requestedCategory ?? dirtyAtStart ?? categories.First();
@@ -1849,7 +2386,11 @@ namespace MediaBrowser.Plugins.TuneIn
                                     var baseline = checkpoint.Categories.FirstOrDefault(value => value.Category == category);
                                     var actual = channel.ReadCategorySnapshot(snapshot, category, importToken, baseline);
                                     namesBeforeImport[category] = actual;
-                                    TuneInStagedImport.ReconcileExistingNames(listings[category], actual);
+                                    TuneInStagedImport.ReconcileExistingNames(listings[category], actual, (folderId, copies) =>
+                                        logger?.Warn("TuneIn {0} name conflict within one folder ({1}): {2}.", category,
+                                            folderId == listings[category].RootId ? category : directory.Resolve(snapshot, folderId).Name,
+                                            string.Join("; ", copies.Select(copy => "'" + copy.Name + "' preserved=" + copy.PreserveName
+                                                + " locked=" + string.Join(",", copy.LockedFields ?? Array.Empty<MediaBrowser.Model.Entities.MetadataFields>())))));
                                     if (actual?.RootName != null)
                                     {
                                         root.Name = listings[category].RootName ?? root.Name;
@@ -1867,14 +2408,33 @@ namespace MediaBrowser.Plugins.TuneIn
                                     progress => Update(() => status.ImportProgress = progress),
                                     snapshot.Value.EnableCatalogIdentityDiagnostics);
                                 directory.CheckCurrent(snapshot, importToken);
-                                checkpoint.DirtyCategory = checkpoint.DirtyCategory ?? currentCategory;
-                                checkpoint.DirtyImportWasScoped = restriction != null;
-                                checkpoint.DirtyDiscoveryPreview = discoveryPreview
-                                    || interimFinal && checkpoint.DirtyDiscoveryPreview;
+                                lock (gate) WriteActiveRecovery();
+                                SyncActiveRecovery(checkpoint);
+                                var previousRecovery = CopyRecovery(activeRecovery);
+                                activeDebtId = null;
+                                activeRecovery.Phase = "import";
+                                activeRecovery.DebtId = Guid.NewGuid().ToString("N");
+                                activeRecovery.Revision = 0;
+                                var debt = new TuneInRefreshDebt
+                                {
+                                    Id = activeRecovery.DebtId,
+                                    Category = currentCategory,
+                                    ImportWasScoped = restriction != null,
+                                    DiscoveryPreview = discoveryPreview || interimFinal && checkpoint.RecoveryDebts.Any(item =>
+                                        item.Category == currentCategory && item.DiscoveryPreview),
+                                    AffectedCategories = appliedCategories.ToList(),
+                                    Recovery = CopyRecovery(activeRecovery),
+                                    PreviousRecovery = previousRecovery
+                                };
+                                checkpoint.RecoveryDebts.Add(debt);
+                                importDebtId = debt.Id;
+                                SyncLegacyDirty(checkpoint);
                                 Persist(snapshot, checkpoint, started);
+                                activeDebtId = importDebtId;
                                 if (progressiveCategory == null) store.ClearDiscovery();
                                 pendingImport = progressiveCategory != null ? null : new PendingImport
                                 {
+                                    DebtId = importDebtId,
                                     DiscoveryKey = snapshot.DiscoveryKey,
                                     RequestedCategory = requestedCategory,
                                     AllowPartial = snapshot.Value.AllowPartialCatalogImport,
@@ -1888,8 +2448,8 @@ namespace MediaBrowser.Plugins.TuneIn
                                 lock (gate)
                                 {
                                     importToken.ThrowIfCancellationRequested();
-                                    activeRecovery.Phase = "import";
-                                    store.WriteRecovery(activeRecovery);
+                                    WriteActiveRecovery();
+                                    debt.PreviousRecovery = null;
                                 }
                                 Update(() =>
                                 {
@@ -1957,10 +2517,26 @@ namespace MediaBrowser.Plugins.TuneIn
                             ? appliedCategories.Contains(category) : listings.ContainsKey(category));
                         if (!discoveryPreview)
                         {
-                            checkpoint.DirtyCategory = null;
-                            checkpoint.DirtyImportWasScoped = false;
-                            checkpoint.DirtyDiscoveryPreview = false;
+                            bool Covered(string category) => appliedCategories.Contains(category)
+                                && completed.Contains(category) && !listings[category].DiscoveryPartial
+                                && listings[category].DiscoveryLimitReason == null;
+                            checkpoint.RecoveryDebts.RemoveAll(debt => debt.Id == importDebtId
+                                || (replay != null && replay.DebtId == debt.Id
+                                    && debt.AffectedCategories.Count != 0
+                                    && debt.AffectedCategories.All(appliedCategories.Contains))
+                                || (debt.ImportWasScoped ? Covered(debt.Category)
+                                    : debt.AffectedCategories.Count != 0 && debt.AffectedCategories.All(Covered)));
+                            SyncLegacyDirty(checkpoint);
+                            if (!checkpoint.RecoveryDebts.Any(debt => debt.Id == activeDebtId))
+                            {
+                                activeDebtId = null;
+                                activeRecovery.DebtId = null;
+                                activeRecovery.Revision = 0;
+                            }
                             checkpoint.CleanedCategories.RemoveAll(appliedCategories.Contains);
+                            checkpoint.NeedsImportCategories.RemoveAll(category => appliedCategories.Contains(category)
+                                && completed.Contains(category) && !listings[category].DiscoveryPartial
+                                && listings[category].DiscoveryLimitReason == null);
                         }
                         if (!discoveryPreview && !interimFinal)
                         {
@@ -1992,9 +2568,10 @@ namespace MediaBrowser.Plugins.TuneIn
                         var restriction = mayScope && requestedCategory != null && !listings[requestedCategory].DiscoveryPartial
                             && !checkpoint.CleanedCategories.Contains(requestedCategory)
                             ? listings[requestedCategory].RootId : null;
-                        if (restriction == null && checkpoint.DirtyImportWasScoped && requestedCategory == dirtyAtStart)
-                            throw new InvalidOperationException("Cannot safely retry the interrupted scoped TuneIn import. "
-                                + "Complete the interrupted category or explicitly refresh all enabled categories.");
+                        if (restriction == null && requestedCategory != null
+                            && checkpoint.RecoveryDebts.Any(debt => debt.ImportWasScoped))
+                            throw new InvalidOperationException("Cannot widen a category import while a scoped TuneIn recovery remains outstanding. "
+                                + "Complete the affected categories or explicitly refresh all enabled categories.");
                         await ApplyImport(restriction).ConfigureAwait(false);
                     }
                     else
@@ -2056,6 +2633,8 @@ namespace MediaBrowser.Plugins.TuneIn
                                 ? "Limited catalog imported; existing in-scope entries retained"
                                 : "Limited discovery completed; compatible catalog retained")
                             : (categories.Length == 0 ? "No enabled categories" : "Completed");
+                        if (checkpoint.RecoveryDebts.Count != 0 || HasUnreconciledSetAside(checkpoint))
+                            status.Phase += "; outstanding recovery remains";
                         if (partial.Count != 0) status.Category = requestedCategory ?? partial.OrderBy(category => category, StringComparer.Ordinal).First();
                         status.Progress = 100;
                         if (partial.Count == 0 && session != null && requestedCategory != null)
@@ -2136,8 +2715,6 @@ namespace MediaBrowser.Plugins.TuneIn
                     }
                     lock (gate)
                     {
-                        if (!retryInterrupted && (!disposed || timedOut || !cancelled) && !discoveryTimedOut)
-                            store.ClearRecovery();
                         status.State = timedOut ? "TimedOut" : cancelled ? "Cancelled" : "Error";
                         status.Activity = stalled && timedOut ? "TuneIn catalog response deadline reached" : null;
                         if (discoveryTimedOut) status.DiscoveryTimeouts++;
@@ -2145,6 +2722,14 @@ namespace MediaBrowser.Plugins.TuneIn
                         if (currentCategory != null && categoryStateKey == snapshot.Key)
                             categoryStates[currentCategory] = timedOut ? "Timed out" : cancelled ? "Cancelled" : "Failed";
                         status.ErrorCode = timedOut || cancelled ? status.State : error.GetType().Name;
+                        // Only a provider response ending this run may be reported as its HTTP status.
+                        if (!cancelled && error is TuneInProviderResponseException terminal)
+                            status.LastHttpStatus = terminal.StatusCode;
+                        else if (!cancelled && !(error is TuneInRateLimitWaitExceededException))
+                        {
+                            recoveredHttpStatus = status.LastHttpStatus;
+                            status.LastHttpStatus = null;
+                        }
                         status.Phase = discoveryTimedOut
                             ? (status.DiscoveryCheckpointUtc.HasValue
                                 ? "Discovery timed out; checkpoint saved"
@@ -2165,6 +2750,7 @@ namespace MediaBrowser.Plugins.TuneIn
                 }
                 finally
                 {
+                    foreach (var overlapToken in overlapTokens) overlapToken.Dispose();
                     if (session != null)
                     {
                         var wait = timings.PacerQueue + timings.Pacing + timings.Backoff;
@@ -2172,7 +2758,7 @@ namespace MediaBrowser.Plugins.TuneIn
                         logger?.Info("TuneIn refresh attempt for {0}: discovery {1:F0} ms wall time; summed request timings: HTTP fetch and parse excluding waits {2:F0} ms; "
                             + "request queue {3:F0} ms; pacing {4:F0} ms; provider backoff {5:F0} ms; cached page parsing {6:F0} ms; "
                             + "Emby import {7:F0} ms; effective catalog interval {8} s min / {9} s max; {10} requests started, {11} cache hits.",
-                            requestedCategory ?? "all", discoveryTime.Elapsed.TotalMilliseconds, fetchMs,
+                            requestedCategory ?? "all", (discoveryTime.Elapsed + overlapTime).TotalMilliseconds, fetchMs,
                             timings.PacerQueue.TotalMilliseconds, timings.Pacing.TotalMilliseconds, timings.Backoff.TotalMilliseconds,
                             timings.CacheReplay.TotalMilliseconds, importTime.Elapsed.TotalMilliseconds,
                             timings.MinIntervalSeconds?.ToString() ?? "n/a", timings.MaxIntervalSeconds?.ToString() ?? "n/a",
@@ -2199,7 +2785,7 @@ namespace MediaBrowser.Plugins.TuneIn
                         }
                         failureLog = failure != null || timedOut || status.ImportTimeouts > 0
                             || activeRecovery.Retries > 0 || status.SkippedBrowseLinks > 0
-                            ? CreateFailureLog(failure, status, skippedEntries, skippedEntriesOmitted, stoppedPhase) : null;
+                            ? CreateFailureLog(failure, status, skippedEntries, skippedEntriesOmitted, stoppedPhase, recoveredHttpStatus) : null;
                     }
                 }
             }
@@ -2224,7 +2810,8 @@ namespace MediaBrowser.Plugins.TuneIn
         }
 
         private static TuneInRefreshFailureLog CreateFailureLog(Exception error, TuneInRefreshStatus failedStatus,
-            IEnumerable<string> skippedEntries = null, int skippedEntriesOmitted = 0, string stoppedPhase = null)
+            IEnumerable<string> skippedEntries = null, int skippedEntriesOmitted = 0, string stoppedPhase = null,
+            int? recoveredHttpStatus = null)
         {
             var lines = new List<string>
             {
@@ -2245,6 +2832,8 @@ namespace MediaBrowser.Plugins.TuneIn
             if (stoppedPhase != null) lines.Add("Stopped during: " + stoppedPhase);
             if (failedStatus.LastHttpStatus.HasValue)
                 lines.Add("TuneIn HTTP status: " + failedStatus.LastHttpStatus.Value);
+            if (recoveredHttpStatus.HasValue)
+                lines.Add("Earlier recovered TuneIn HTTP status (not the cause of this stop): " + recoveredHttpStatus.Value);
             lines.AddRange(TuneInImportStallDiagnostics.DescribePending(failedStatus.ImportProgress));
             if (failedStatus.SkippedBrowseLinks != 0)
                 lines.Add("Skipped malformed catalog links: " + failedStatus.SkippedBrowseLinks
@@ -2277,9 +2866,12 @@ namespace MediaBrowser.Plugins.TuneIn
                 checkpoint.ConfigurationKey = snapshot.Key;
                 checkpoint.SavedUtc = clock();
                 checkpoint.StartedUtc = started;
+                SyncActiveRecovery(checkpoint);
                 store.Write(checkpoint);
                 dirtyCategory = checkpoint.DirtyCategory;
                 dirtyImportWasScoped = checkpoint.DirtyImportWasScoped;
+                recoveryDebts = checkpoint.RecoveryDebts.ToList();
+                hasUnassociatedRecovery = HasUnreconciledSetAside(checkpoint);
                 hasCompleteBaseline = HasCompleteBaseline(checkpoint);
                 status.ImportMayHavePartiallyApplied = checkpoint.DirtyCategory != null;
                 if (published != null) committed = published;
