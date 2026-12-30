@@ -63,6 +63,9 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             {
                 var result = TuneInArtworkStorage.Check(root);
                 Assert.True(result.Writable);
+                Assert.Equal("Writable", result.MessageCode);
+                Assert.Equal(root, result.ConfiguredFolder);
+                Assert.Equal(Path.GetFullPath(root), result.ResolvedFolder);
                 Assert.Contains(root, result.Message);
                 Assert.Contains("Resolved folder", result.Message);
                 Assert.Empty(Directory.GetFileSystemEntries(root));
@@ -79,11 +82,23 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             {
                 var result = TuneInArtworkStorage.Check(Path.Combine(blocker, "artwork"));
                 Assert.False(result.Writable);
+                Assert.Equal("CheckFailed", result.MessageCode);
+                Assert.Equal(Path.Combine(blocker, "artwork"), result.ConfiguredFolder);
+                Assert.False(string.IsNullOrEmpty(result.FailureDetail));
                 Assert.Contains(blocker, result.Message);
                 Assert.Contains("Emby service account", result.Message);
                 Assert.Contains("writable", result.Message);
             }
             finally { File.Delete(blocker); }
+        }
+
+        [Fact]
+        public void MissingPathHasAStableMessageCode()
+        {
+            var result = TuneInArtworkStorage.Check(null);
+            Assert.False(result.Writable);
+            Assert.Equal("PathUnavailable", result.MessageCode);
+            Assert.Contains("unavailable", result.Message);
         }
 
         [Fact]

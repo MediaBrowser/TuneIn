@@ -739,6 +739,7 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
 
             var status = Assert.IsType<TuneInDiagnosticsStatus>(service.Get(new GetTuneInDiagnostics()));
             Assert.NotNull(status.StorageError);
+            Assert.Equal("StorageUnavailable", status.StorageErrorCode);
             Assert.Contains("private storage could not be verified", status.StorageError);
             Assert.Null(status.HasStoredPacks);
         }

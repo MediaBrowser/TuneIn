@@ -13,6 +13,10 @@ namespace MediaBrowser.Plugins.TuneIn
     {
         public bool Writable { get; set; }
         public string Message { get; set; }
+        public string MessageCode { get; set; }
+        public string ConfiguredFolder { get; set; }
+        public string ResolvedFolder { get; set; }
+        public string FailureDetail { get; set; }
     }
 
     public sealed class TuneInArtworkStorageService : IService, IRequiresRequest
@@ -64,7 +68,7 @@ namespace MediaBrowser.Plugins.TuneIn
         internal static TuneInArtworkStorageStatus Check(string root)
         {
             if (string.IsNullOrWhiteSpace(root))
-                return Failure("The artwork storage path is unavailable.");
+                return Failure("The artwork storage path is unavailable.", null, "PathUnavailable", null);
             string probe = null, renamed = null;
             try
             {
@@ -95,6 +99,9 @@ namespace MediaBrowser.Plugins.TuneIn
                 return new TuneInArtworkStorageStatus
                 {
                     Writable = true,
+                    MessageCode = "Writable",
+                    ConfiguredFolder = root,
+                    ResolvedFolder = resolved,
                     Message = "Artwork storage is writable. Configured folder: '" + root
                         + "'. Resolved folder: '" + resolved + "'."
                 };
@@ -102,13 +109,16 @@ namespace MediaBrowser.Plugins.TuneIn
             catch (Exception error) when (error is IOException || error is UnauthorizedAccessException
                 || error is ArgumentException || error is NotSupportedException)
             {
-                return Failure("Artwork storage check failed for '" + root + "': " + error.Message);
+                return Failure("Artwork storage check failed for '" + root + "': " + error.Message, root, "CheckFailed", error.Message);
             }
         }
 
-        private static TuneInArtworkStorageStatus Failure(string message) => new TuneInArtworkStorageStatus
+        private static TuneInArtworkStorageStatus Failure(string message, string configuredFolder, string messageCode, string detail) => new TuneInArtworkStorageStatus
         {
             Writable = false,
+            ConfiguredFolder = configuredFolder,
+            MessageCode = messageCode,
+            FailureDetail = detail,
             Message = message + " Check that the Emby service account can create, rename and delete files "
                 + "in the artwork folder and that its filesystem or container mount is writable."
         };

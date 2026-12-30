@@ -14,6 +14,7 @@ namespace MediaBrowser.Plugins.TuneIn
         public string Category { get; set; }
         public string Parent { get; set; }
         public bool Refresh { get; set; }
+        public string Locale { get; set; }
     }
 
     public class TuneInSelectorService : IService, IRequiresRequest
@@ -31,7 +32,8 @@ namespace MediaBrowser.Plugins.TuneIn
         {
             if (Request == null)
                 throw new UnauthorizedAccessException("TuneIn selectors require administrator access.");
-            return await directory.SelectAsync(request.Category, request.Parent, request.Refresh, Request.CancellationToken)
+            return await directory.SelectAsync(request.Category, request.Parent, request.Refresh, Request.CancellationToken,
+                    locale: request.Locale)
                 .ConfigureAwait(false);
         }
     }

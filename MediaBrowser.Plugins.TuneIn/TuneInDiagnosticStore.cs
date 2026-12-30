@@ -38,6 +38,7 @@ namespace MediaBrowser.Plugins.TuneIn
     {
         public bool CaptureAvailable { get; set; }
         public string StorageError { get; set; }
+        public string StorageErrorCode { get; set; }
         public bool? HasStoredPacks { get; set; }
         public int UnreadablePacks { get; set; }
         public int FutureDatedPacks { get; set; }

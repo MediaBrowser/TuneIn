@@ -1,5 +1,6 @@
 using MediaBrowser.Controller.Channels;
 using MediaBrowser.Model.Channels;
+using MediaBrowser.Model.Entities;
 using System;
 using System.Diagnostics;
 using System.Collections.Generic;
@@ -69,6 +70,10 @@ namespace MediaBrowser.Plugins.TuneIn
         public string ContentType { get; set; }
         public string MediaType { get; set; }
         public string ImageUrl { get; set; }
+        public string ManagedName { get; set; }
+        public MetadataFields[] LockedFields { get; set; }
+        [System.ComponentModel.DefaultValue(false)]
+        public bool PreserveName { get; set; }
         [System.ComponentModel.DefaultValue(false)]
         public bool ForceUpdate { get; set; }
     }
@@ -91,15 +96,31 @@ namespace MediaBrowser.Plugins.TuneIn
         internal TuneInStationCounts Copy() => (TuneInStationCounts)MemberwiseClone();
     }
 
+    public sealed class TuneInDiscoveryLimit
+    {
+        public string Code { get; set; }
+        public int Value { get; set; }
+    }
+
     public sealed class TuneInCategorySnapshot
     {
         public string Category { get; set; }
         public string RootId { get; set; }
+        public string LibraryLanguage { get; set; }
+        [System.ComponentModel.DefaultValue(false)]
+        public bool UseCommittedBrowsing { get; set; }
+        public string RootName { get; set; }
+        public string RootManagedName { get; set; }
+        public MetadataFields[] RootLockedFields { get; set; }
+        [System.ComponentModel.DefaultValue(false)]
+        public bool PreserveRootName { get; set; }
         public string Fingerprint { get; set; }
         public bool? MusicSubgenres { get; set; }
         public DateTime? LastRefreshUtc { get; set; }
         public bool DiscoveryPartial { get; set; }
         public string DiscoveryLimitReason { get; set; }
+        public List<TuneInDiscoveryLimit> DiscoveryLimits { get; set; }
+        public bool ShouldSerializeDiscoveryLimits() => DiscoveryLimits?.Count > 0;
         public TuneInStationCounts StationCounts { get; set; }
         public List<TuneInFolderSnapshot> Folders { get; set; } = new List<TuneInFolderSnapshot>();
     }
@@ -304,14 +325,21 @@ namespace MediaBrowser.Plugins.TuneIn
                     || category.StationCounts?.EmbyStations > TuneInStagedImport.MaxItems
                     || category.StationCounts?.NotInLatestDiscovery < 0
                     || category.StationCounts?.NotInLatestDiscovery > TuneInStagedImport.MaxItems
+                    || category.DiscoveryLimits?.Count > 2
+                    || category.DiscoveryLimits != null && category.DiscoveryLimits.Any(limit =>
+                        limit == null || string.IsNullOrEmpty(limit.Code) || limit.Code.Length > 64 || limit.Value < 0)
                     || (category.StationCounts?.EmbyCountError?.Length ?? 0) > 100
+                    || (category.RootName?.Length ?? 0) > 256 || (category.RootManagedName?.Length ?? 0) > 256
+                    || category.LibraryLanguage != null && !TuneInLocalizationService.IsSupportedLibraryLanguage(category.LibraryLanguage)
+                    || !ValidLockedFields(category.RootLockedFields)
                     || category.Fingerprint?.Length != 64)
                 || checkpoint.Categories.Select(category => category.Category).Distinct().Count() != checkpoint.Categories.Count
                 || checkpoint.Categories.Sum(category => category.Folders.Sum(folder =>
                     128L + (folder?.Id?.Length ?? 0) * 2L + (folder?.Items ?? new List<TuneInItemSnapshot>())
                     .Sum(item => 256L + 2L * ((item?.Id?.Length ?? 0) + (item?.Name?.Length ?? 0)
                     + (item?.Type?.Length ?? 0) + (item?.ContentType?.Length ?? 0)
-                    + (item?.MediaType?.Length ?? 0) + (item?.ImageUrl?.Length ?? 0))))) > TuneInStagedImport.MaxEstimatedBytes
+                    + (item?.MediaType?.Length ?? 0) + (item?.ImageUrl?.Length ?? 0)
+                    + (item?.ManagedName?.Length ?? 0)) + 4L * (item?.LockedFields?.Length ?? 0)))) > TuneInStagedImport.MaxEstimatedBytes
                 || (checkpoint.DirtyCategory != null && !validCategories.Contains(checkpoint.DirtyCategory))
                 || (checkpoint.DirtyImportWasScoped && checkpoint.DirtyCategory == null)
                 || (checkpoint.DirtyDiscoveryPreview && !checkpoint.DirtyImportWasScoped))
@@ -323,6 +351,7 @@ namespace MediaBrowser.Plugins.TuneIn
                     || folder.Id.Length > 6000 || folder.Items == null || folder.Items.Count > TuneInStagedImport.MaxItems
                     || folder.Items.Any(item => item == null || string.IsNullOrEmpty(item.Id)
                         || item.Id.Length > 6000 || (item.Name ?? "").Length > 256
+                        || (item.ManagedName?.Length ?? 0) > 256 || !ValidLockedFields(item.LockedFields)
                         || (item.ImageUrl ?? "").Length > 2048
                         || !Enum.IsDefined(typeof(ChannelItemType), item.Type)
                         || !Enum.IsDefined(typeof(ChannelMediaContentType), item.ContentType)
@@ -335,6 +364,11 @@ namespace MediaBrowser.Plugins.TuneIn
                     throw new InvalidDataException("TuneIn category snapshot fingerprint does not match its items.");
             }
         }
+
+        private static bool ValidLockedFields(MetadataFields[] fields) =>
+            fields == null || fields.Length <= Enum.GetValues(typeof(MetadataFields)).Length
+                && fields.Distinct().Count() == fields.Length
+                && fields.All(field => Enum.IsDefined(typeof(MetadataFields), field));
 
     }
 

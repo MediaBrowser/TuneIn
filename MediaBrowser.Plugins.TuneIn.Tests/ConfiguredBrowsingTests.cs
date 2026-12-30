@@ -167,7 +167,7 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             var before = directory.Snapshot();
             var legacyOverrides = new System.Xml.Serialization.XmlAttributeOverrides();
             foreach (var member in new[] { "RefreshSchedules", "ApiRequestIntervalSeconds", "MaximumSimultaneousCatalogRequests", "MaximumRateLimitWaitMinutes", "MaximumConsecutiveRateLimitRetries", "EnableForbiddenRetries", "MaximumForbiddenRetries", "DiscoveryDeadlineHours", "ImportDeadlineHours", "MaxStationCount", "TraversalDepthLimit", "EnableCatalogIdentityDiagnostics", "CaptureCatalogErrorResponse", "VerifyStoredLibraryAfterImport", "StoredLibraryObservationSeconds", "AllowDirectHlsPlayback", "HideRegionalGenres",
-                "IncludeMusicSubgenres", "AllowPartialCatalogImport", "EnableDiscoveryProgressiveImport", "DiscoveryImportRiskVersion",
+                "IncludeMusicSubgenres", "LibraryLanguage", "AllowPartialCatalogImport", "EnableDiscoveryProgressiveImport", "DiscoveryImportRiskVersion",
                 "DiscoveryImportRiskAcceptedUtc", "DiscoveryImportRiskToken", "ProgressiveFirstEntries",
                 "ProgressiveMinimumNewEntries", "ProgressiveMinimumGrowthPercent", "ProgressiveMinimumIntervalSeconds",
                 "ProgressiveMaximumPasses", "HasStartedCatalogRefresh", "SkipOptionalStartupChecks",
@@ -1181,6 +1181,97 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
         }
 
         [Fact]
+        public async Task LocalizedSelectorsAreIsolatedAndRetainCanonicalSavedLabels()
+        {
+            var requests = new List<DirectoryRequest>();
+            var config = Ready();
+            var directory = new TuneInDirectory(() => config, (request, token) =>
+            {
+                requests.Add(request);
+                var locale = request.Parameters.GetValueOrDefault("locale");
+                var id = request.Parameters.GetValueOrDefault("id");
+                var root = id == "r0";
+                var name = locale == "de-de" ? (root ? "Europa" : "Deutschland")
+                    : locale == "ja-jp" ? (root ? "Europe JA" : "Germany JA")
+                    : root ? "Europe" : "Germany";
+                return Task.FromResult(Opml(Link(root ? "r2" : "r3", name)));
+            });
+            var german = Assert.Single((await directory.SelectAsync("location", null, false, Token, locale: "de-DE")).Items);
+            var japanese = Assert.Single((await directory.SelectAsync("location", null, false, Token, locale: "ja-JP")).Items);
+            var english = Assert.Single((await directory.SelectAsync("location", null, false, Token)).Items);
+            Assert.Equal("Europa", german.Name);
+            Assert.Equal("Europe JA", japanese.Name);
+            Assert.Equal("Europe", german.CanonicalName);
+            Assert.Equal("Europe", english.Name);
+            Assert.Equal(3, requests.Count);
+            Assert.Equal("en", requests[0].Parameters["locale"]);
+            var child = Assert.Single((await directory.SelectAsync("location", "r2", false, Token, locale: "de-DE")).Items);
+            Assert.Equal("Europa / Deutschland", child.Path);
+            Assert.Equal("Europe / Germany", child.CanonicalPath);
+            Assert.Equal(5, requests.Count);
+            await directory.SelectAsync("location", "r2", false, Token, locale: "de-DE");
+            Assert.Equal(5, requests.Count);
+            await Assert.ThrowsAsync<ArgumentException>(() =>
+                directory.SelectAsync("location", null, false, Token, locale: "../de"));
+        }
+
+        [Theory]
+        [InlineData("language")]
+        [InlineData("local")]
+        public async Task LanguageAndLocalSelectorsUseProviderTranslationsWithoutChangingCanonicalChoices(string category)
+        {
+            var config = Ready();
+            var directory = new TuneInDirectory(() => config, (request, token) =>
+            {
+                var translated = request.Parameters.GetValueOrDefault("locale") == "ja";
+                var name = translated ? "日本語" : "Japanese";
+                var row = category == "language"
+                    ? $"<outline type='link' text='{name}' URL='https://opml.radiotime.com/Browse.ashx?c=lang&amp;filter=l1'/>"
+                    : Link("r1", name);
+                return Task.FromResult(Opml(row));
+            });
+            var item = Assert.Single((await directory.SelectAsync(category, null, false, Token, locale: "ja")).Items);
+            Assert.Equal(category == "language" ? "l1" : "r1", item.Id);
+            Assert.Equal("日本語", item.Name);
+            Assert.Equal("Japanese", item.CanonicalName);
+            Assert.Equal("Japanese", item.CanonicalPath);
+        }
+
+        [Fact]
+        public async Task LocalizedSelectorsKeepCanonicalIdsWhenProviderResultsDiffer()
+        {
+            var config = Ready();
+            var directory = new TuneInDirectory(() => config, (request, token) =>
+            {
+                var locale = request.Parameters.GetValueOrDefault("locale");
+                return Task.FromResult(Opml(locale == "de-de"
+                   ? Link("r2", "Europa") + Link("r9", "Extra")
+                   : Link("r2", "Europe") + Link("r3", "Asia")));
+            });
+            var result = await directory.SelectAsync("location", null, false, Token, locale: "de-DE");
+            Assert.Equal(new[] { "r2", "r3" }, result.Items.Select(item => item.Id));
+            Assert.Equal(new[] { "Europa", "Asia" }, result.Items.Select(item => item.Name));
+            Assert.Equal(new[] { "Europe", "Asia" }, result.Items.Select(item => item.CanonicalName));
+            await Assert.ThrowsAsync<ArgumentException>(() =>
+                directory.SelectAsync("location", "r9", false, Token, locale: "de-DE"));
+            await Assert.ThrowsAsync<ArgumentException>(() =>
+                directory.SelectAsync("location", "r2", false, Token, locale: "ja-JP"));
+        }
+
+        [Fact]
+        public async Task LocalizedSelectorProviderFailureIsNotHidden()
+        {
+            var config = Ready();
+            var directory = new TuneInDirectory(() => config, (request, token) =>
+                request.Parameters.GetValueOrDefault("locale") == "de-de"
+                   ? Task.FromException<XDocument>(new IOException("Provider unavailable"))
+                   : Task.FromResult(Opml(Link("g1", "Rock"))));
+            await Assert.ThrowsAsync<IOException>(() =>
+                directory.SelectAsync("music", null, false, Token, locale: "de-DE"));
+            Assert.Equal("Rock", Assert.Single((await directory.SelectAsync("music", null, false, Token)).Items).Name);
+        }
+
+        [Fact]
         public async Task LanguageExpandsProviderGroupsWithoutSavingThemAsLanguages()
         {
             var config = Ready();
@@ -1390,6 +1481,170 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                 Name = "More Stations"
             });
             Assert.Equal("Paged station", Assert.Single((await browser.GetItemsAsync(paged, Token)).Items).Name);
+        }
+
+        [Fact]
+        public async Task LocalizedRefreshKeepsCanonicalIdentityAndFallsBackForMissingOrAmbiguousLabels()
+        {
+            var config = Ready();
+            config.EnableTalk = true;
+            var requests = new List<string>();
+            var directory = new TuneInDirectory(() => config, (request, _) =>
+            {
+                var locale = request.Parameters.GetValueOrDefault("locale");
+                requests.Add(locale ?? "canonical");
+                return Task.FromResult(locale == "de"
+                    ? Opml("<outline type='audio' text='Eins' guide_id='s1'/>"
+                        + "<outline type='audio' text='Zwei A' guide_id='s2'/>"
+                        + "<outline type='audio' text='Zwei B' guide_id='s2'/>")
+                    : Opml("<outline type='audio' text='One' guide_id='s1'/>"
+                        + "<outline type='audio' text='Two' guide_id='s2'/>"
+                        + "<outline type='audio' text='Three' guide_id='s3'/>"));
+            });
+            var snapshot = directory.Snapshot();
+            var canonical = new TuneInBrowsing(directory, _ => null);
+            var localized = new TuneInBrowsing(directory, _ => null, libraryLanguage: "de");
+            var root = canonical.CategoryRoot(snapshot, "talk");
+            var english = (await canonical.GetItemsAsync(root.Id, Token)).Items;
+            var german = (await localized.GetItemsAsync(root.Id, Token)).Items;
+            Assert.Equal(english.Select(item => item.Id), german.Select(item => item.Id));
+            Assert.Equal(new[] { "Eins", "Two", "Three" }, german.Select(item => item.Name));
+            Assert.Equal(new[] { "canonical", "canonical", "de" }, requests);
+        }
+
+        [Fact]
+        public async Task LocalizedSelectionsKeepCanonicalNavigationIds()
+        {
+            var config = Ready();
+            config.EnableMusic = true;
+            config.MusicMode = "selected";
+            config.Music.Add(new CatalogSelection
+            { Id = "g79", Name = "Rock", AncestorIds = new List<string> { "music" } });
+            var directory = new TuneInDirectory(() => config, (request, _) =>
+                Task.FromResult(Opml(Link("g79", request.Parameters.GetValueOrDefault("locale") == "de" ? "Rockmusik" : "Rock"))));
+            var snapshot = directory.Snapshot();
+            var plain = new TuneInBrowsing(directory, _ => null);
+            var localized = new TuneInBrowsing(directory, _ => null, libraryLanguage: "de");
+            var root = plain.CategoryRoot(snapshot, "music");
+            var original = Assert.Single((await plain.GetItemsAsync(root.Id, Token)).Items);
+            var translated = Assert.Single((await localized.GetItemsAsync(root.Id, Token)).Items);
+            Assert.Equal(original.Id, translated.Id);
+            Assert.Equal("Rockmusik", translated.Name);
+            Assert.Equal("Rock", directory.Resolve(snapshot, translated.Id).Name);
+        }
+
+        [Fact]
+        public async Task LocalizedProviderFailureDoesNotReturnASuccessfulCatalog()
+        {
+            var config = Ready();
+            config.EnableTalk = true;
+            var directory = new TuneInDirectory(() => config, (request, _) =>
+                request.Parameters.ContainsKey("locale")
+                    ? Task.FromException<XDocument>(new IOException("Provider unavailable"))
+                    : Task.FromResult(Opml("<outline type='audio' text='Radio' guide_id='s1'/>")));
+            var browser = new TuneInBrowsing(directory, _ => null, libraryLanguage: "de");
+            var root = browser.CategoryRoot(directory.Snapshot(), "talk");
+            await Assert.ThrowsAsync<IOException>(() => browser.GetItemsAsync(root.Id, Token));
+        }
+
+        [Fact]
+        public async Task LocalizedSelectedTopicKeepsCanonicalIdentity()
+        {
+            var config = Ready();
+            config.EnableTalk = true;
+            config.TalkMode = "selected";
+            config.TalkIds.Add("g214");
+            var directory = new TuneInDirectory(() => config, (request, _) =>
+                Task.FromResult(Opml(Link("g214", request.Parameters.GetValueOrDefault("locale") == "de" ? "Nachrichten" : "News"))));
+            var snapshot = directory.Snapshot();
+            var canonical = new TuneInBrowsing(directory, _ => null);
+            var translated = new TuneInBrowsing(directory, _ => null, libraryLanguage: "de");
+            var root = canonical.CategoryRoot(snapshot, "talk");
+            var original = Assert.Single((await canonical.GetItemsAsync(root.Id, Token)).Items);
+            var localized = Assert.Single((await translated.GetItemsAsync(root.Id, Token)).Items);
+            Assert.Equal(original.Id, localized.Id);
+            Assert.Equal("Nachrichten", localized.Name);
+        }
+
+        [Fact]
+        public void LibraryLanguageDoesNotChangeNavigationIdentity()
+        {
+            var config = Ready();
+            config.EnableMusic = true;
+            var english = new ConfigurationSnapshot(config);
+            config.LibraryLanguage = "de";
+            var german = new ConfigurationSnapshot(config);
+            Assert.Equal(english.Key, german.Key);
+            Assert.NotEqual(english.DiscoveryKey, german.DiscoveryKey);
+            Assert.Equal("Musik", TuneInLocalizationService.BundledCategoryName("de", "Music"));
+            config.LibraryLanguage = "invalid";
+            Assert.Throws<ArgumentException>(() => ConfigurationSnapshot.Validate(config));
+        }
+
+        [Theory]
+        [InlineData("nl-NL")]
+        [InlineData("fr-FR")]
+        [InlineData("de-DE")]
+        [InlineData("hi-IN")]
+        [InlineData("it-IT")]
+        [InlineData("ja-JP")]
+        [InlineData("ko-KR")]
+        [InlineData("pt-PT")]
+        [InlineData("ru-RU")]
+        [InlineData("zh-CN")]
+        [InlineData("es-ES")]
+        [InlineData("sv-SV")]
+        [InlineData("zh-TW")]
+        [InlineData("tr-TR")]
+        [InlineData("en-GB")]
+        [InlineData("en-US")]
+        public async Task AdvertisedLibraryLocalesAreValidatedAndForwardedWithoutChangingIdentity(string locale)
+        {
+            var config = Ready();
+            config.EnableTalk = true;
+            config.LibraryLanguage = locale;
+            ConfigurationSnapshot.Validate(config);
+            var requests = new List<string>();
+            var directory = new TuneInDirectory(() => config, (request, _) =>
+            {
+                var requested = request.Parameters.GetValueOrDefault("locale");
+                requests.Add(requested);
+                return Task.FromResult(Opml("<outline type='audio' text='"
+                    + (requested == locale ? "Translated" : "Canonical") + "' guide_id='s1'/>"));
+            });
+            var snapshot = directory.Snapshot();
+            var canonical = new TuneInBrowsing(directory, _ => null);
+            var localized = new TuneInBrowsing(directory, _ => null, libraryLanguage: locale);
+            var root = canonical.CategoryRoot(snapshot, "talk");
+            var original = Assert.Single((await canonical.GetItemsAsync(root.Id, Token)).Items);
+            var translated = Assert.Single((await localized.GetItemsAsync(root.Id, Token)).Items);
+            Assert.Equal(original.Id, translated.Id);
+            Assert.Equal("Translated", translated.Name);
+            Assert.Contains(locale, requests);
+        }
+
+        [Theory]
+        [InlineData("de-DE", "Musik")]
+        [InlineData("ja-JP", "音楽")]
+        [InlineData("fr-FR", "Music")]
+        [InlineData("zh-TW", "Music")]
+        [InlineData("en-GB", "Music")]
+        public void LibraryCategoryNamesUseBundledCatalogOrCanonicalFallback(string locale, string expected)
+        {
+            Assert.Equal(expected, TuneInLocalizationService.BundledCategoryName(locale, "Music"));
+        }
+
+        [Theory]
+        [InlineData("")]
+        [InlineData("fr")]
+        [InlineData("en-AU")]
+        [InlineData("zh-HK")]
+        [InlineData("../ja-JP")]
+        public void UnsupportedLibraryLocalesAreRejected(string locale)
+        {
+            var config = Ready();
+            config.LibraryLanguage = locale;
+            Assert.Throws<ArgumentException>(() => ConfigurationSnapshot.Validate(config));
         }
 
         [Fact]

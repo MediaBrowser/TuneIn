@@ -64,6 +64,11 @@ namespace MediaBrowser.Plugins.TuneIn
                 {
                     Name = "tuneinjs",
                     EmbeddedResourcePath = GetType().Namespace + ".Configuration.configPage.js"
+                },
+                new PluginPageInfo
+                {
+                    Name = "tuneinlocalization",
+                    EmbeddedResourcePath = GetType().Namespace + ".Configuration.localization.js"
                 }
             };
         }

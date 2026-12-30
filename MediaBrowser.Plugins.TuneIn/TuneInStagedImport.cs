@@ -43,6 +43,7 @@ namespace MediaBrowser.Plugins.TuneIn
         internal int ImportRefreshLevel { get; private set; }
         internal bool DiscoveryIncomplete => incompleteFolders.Count != 0;
         internal string DiscoveryLimitReason { get; private set; }
+        internal List<TuneInDiscoveryLimit> DiscoveryLimits { get; private set; }
         internal HashSet<string> StationIds(Func<string, string> stationId) => new HashSet<string>(folders.Values
             .SelectMany(folder => folder.Items).Where(item => item.Type == ChannelItemType.Media)
             .Select(item => stationId(item.Id)).Where(id => id != null), StringComparer.Ordinal);
@@ -166,6 +167,11 @@ namespace MediaBrowser.Plugins.TuneIn
             foreach (var listing in staged.folders.Values)
                 listing.Items.RemoveAll(item => item.Type == ChannelItemType.Folder && !staged.folders.ContainsKey(item.Id));
             depthLimited |= staged.TrimDiscoveryDepth(traversalDepthLimit);
+            staged.DiscoveryLimits = new List<TuneInDiscoveryLimit>();
+            if (stationLimited)
+                staged.DiscoveryLimits.Add(new TuneInDiscoveryLimit { Code = "StationCount", Value = maxStationCount.Value });
+            if (depthLimited)
+                staged.DiscoveryLimits.Add(new TuneInDiscoveryLimit { Code = "TraversalDepth", Value = traversalDepthLimit });
             staged.DiscoveryLimitReason = string.Join("; ", new[]
             {
                 stationLimited ? $"Max Station Count {maxStationCount} reached (per top-level category)" : null,
@@ -313,6 +319,10 @@ namespace MediaBrowser.Plugins.TuneIn
             if (previous.Category != category || previous.RootId != Root.Id)
                 throw new InvalidOperationException("The retained category does not match TuneIn discovery.");
             var merged = previous.Folders.ToDictionary(folder => folder.Id, RestoreFolder, StringComparer.Ordinal);
+            var oldItems = previous.Folders.SelectMany(folder => folder.Items)
+                .GroupBy(item => item.Id, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.Ordinal);
+            var desiredNames = new Dictionary<string, string>(StringComparer.Ordinal);
             var known = new Dictionary<string, List<(string Folder, ChannelItemInfo Item)>>(StringComparer.Ordinal);
             foreach (var folder in merged)
                 foreach (var item in folder.Value.Items)
@@ -322,8 +332,15 @@ namespace MediaBrowser.Plugins.TuneIn
                     placements.Add((folder.Key, item));
                 }
             var retainedFolders = new HashSet<string>(merged.Keys, StringComparer.Ordinal);
-            var folderIds = previous.Folders.GroupBy(folder => membershipKey(folder.Id), StringComparer.Ordinal)
-                .ToDictionary(group => group.Key, group => group.First().Id, StringComparer.Ordinal);
+            var retainedFolderGroups = previous.Folders.GroupBy(folder => membershipKey(folder.Id), StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.Select(folder => folder.Id).ToArray(), StringComparer.Ordinal);
+            var discoveredFolderGroups = folders.Keys.GroupBy(membershipKey, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.Ordinal);
+            if (discoveredFolderGroups.Any(group => group.Value.Length != 1
+                || retainedFolderGroups.TryGetValue(group.Key, out var retained) && retained.Length != 1))
+                throw new InvalidOperationException("TuneIn folder identities are ambiguous; the category cannot be safely reconciled.");
+            var folderIds = retainedFolderGroups.Where(group => group.Value.Length == 1)
+                .ToDictionary(group => group.Key, group => group.Value[0], StringComparer.Ordinal);
             foreach (var folder in folders.Keys)
                 if (!folderIds.ContainsKey(membershipKey(folder))) folderIds[membershipKey(folder)] = folder;
             foreach (var folder in folders)
@@ -339,10 +356,13 @@ namespace MediaBrowser.Plugins.TuneIn
                     {
                         foreach (var placement in placements)
                         {
-                            placement.Item.ForceUpdate |= placement.Item.Name != item.Name
+                            var preserveName = oldItems.TryGetValue(placement.Item.Id, out var saved)
+                                && saved.Any(value => value.PreserveName);
+                            desiredNames[placement.Item.Id] = item.Name;
+                            placement.Item.ForceUpdate |= !preserveName && placement.Item.Name != item.Name
                                 || placement.Item.ContentType != item.ContentType || placement.Item.MediaType != item.MediaType
                                 || !string.IsNullOrEmpty(item.ImageUrl) && placement.Item.ImageUrl != item.ImageUrl;
-                            placement.Item.Name = item.Name;
+                            if (!preserveName) placement.Item.Name = item.Name;
                             placement.Item.ContentType = item.ContentType;
                             placement.Item.MediaType = item.MediaType;
                             if (!string.IsNullOrEmpty(item.ImageUrl)) placement.Item.ImageUrl = item.ImageUrl;
@@ -371,14 +391,58 @@ namespace MediaBrowser.Plugins.TuneIn
             var count = 0;
             if (merged.Count > MaxFolders) throw new InvalidOperationException("Retained TuneIn category exceeds its folder limit.");
             foreach (var folder in merged) CheckListingBudget(folder.Key, folder.Value, ref bytes, ref count);
-            return CreateSnapshot(category, merged, DiscoveryIncomplete);
+            var result = CreateSnapshot(category, merged, DiscoveryIncomplete);
+            foreach (var item in result.Folders.SelectMany(folder => folder.Items))
+            {
+                if (!oldItems.TryGetValue(item.Id, out var saved)) continue;
+                item.PreserveName = saved.Any(value => value.PreserveName);
+                item.ManagedName = desiredNames.TryGetValue(item.Id, out var desired)
+                    ? desired : saved[0].ManagedName ?? saved[0].Name;
+            }
+            return result;
         }
 
         private static ChannelItemInfo CopyItem(ChannelItemInfo item) => new ChannelItemInfo
         {
             Id = item.Id, Name = item.Name, Type = item.Type, ContentType = item.ContentType,
-            MediaType = item.MediaType, ImageUrl = item.ImageUrl, ForceUpdate = item.ForceUpdate
+            MediaType = item.MediaType, ImageUrl = item.ImageUrl, ForceUpdate = item.ForceUpdate,
+            LockedFields = item.LockedFields?.ToArray()
         };
+
+        internal static void ReconcileExistingNames(TuneInCategorySnapshot target, TuneInCategorySnapshot inventory)
+        {
+            if (inventory == null) return;
+            if (inventory.RootName != null)
+            {
+                if (inventory.PreserveRootName)
+                {
+                    target.RootManagedName = target.RootManagedName ?? target.RootName;
+                    target.RootName = inventory.RootName;
+                    target.PreserveRootName = true;
+                }
+                target.RootLockedFields = inventory.RootLockedFields?.ToArray();
+            }
+            var actual = inventory.Folders.SelectMany(folder => folder.Items)
+                .GroupBy(item => item.Id, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.Ordinal);
+            foreach (var item in target.Folders.SelectMany(folder => folder.Items))
+            {
+                if (!actual.TryGetValue(item.Id, out var matches)) continue;
+                var existing = matches[0];
+                if (matches.Any(value => value.Name != existing.Name || value.PreserveName != existing.PreserveName
+                    || !(value.LockedFields ?? Array.Empty<MediaBrowser.Model.Entities.MetadataFields>())
+                        .SequenceEqual(existing.LockedFields ?? Array.Empty<MediaBrowser.Model.Entities.MetadataFields>())))
+                    throw new InvalidOperationException("Existing TuneIn item metadata is ambiguous; import cannot safely proceed.");
+                if (existing.PreserveName)
+                {
+                    item.ManagedName = item.ManagedName ?? item.Name;
+                    item.Name = existing.Name;
+                    item.PreserveName = true;
+                }
+                item.LockedFields = existing.LockedFields?.ToArray();
+            }
+            target.Fingerprint = Fingerprint(target.Folders);
+        }
 
         // Emby shows TuneIn's More Stations/Shows pages as folders; list their entries in the paged folder instead.
         private Dictionary<string, ChannelItemResult> FoldForwardPages(Dictionary<string, ChannelItemResult> source)
@@ -440,6 +504,8 @@ namespace MediaBrowser.Plugins.TuneIn
                         ContentType = item.ContentType.ToString(),
                         MediaType = item.MediaType.ToString(),
                         ImageUrl = item.ImageUrl ?? "",
+                        ManagedName = item.Name ?? "",
+                        LockedFields = item.LockedFields?.ToArray(),
                         ForceUpdate = item.ForceUpdate
                     }).ToList()
                 })
@@ -447,15 +513,20 @@ namespace MediaBrowser.Plugins.TuneIn
             var snapshotBytes = listings.Sum(folder => 128L + (folder.Id?.Length ?? 0) * 2L
                 + folder.Items.Sum(item => 256L + 2L * ((item.Id?.Length ?? 0) + (item.Name?.Length ?? 0)
                     + (item.Type?.Length ?? 0) + (item.ContentType?.Length ?? 0)
-                    + (item.MediaType?.Length ?? 0) + (item.ImageUrl?.Length ?? 0))));
+                    + (item.MediaType?.Length ?? 0) + (item.ImageUrl?.Length ?? 0)
+                    + (item.ManagedName?.Length ?? 0)) + 4L * (item.LockedFields?.Length ?? 0)));
             if (snapshotBytes > MaxEstimatedBytes)
                 throw new InvalidOperationException("TuneIn category snapshot exceeds its durable state limit.");
             var snapshot = new TuneInCategorySnapshot
             {
                 Category = category,
                 RootId = Root.Id,
+                RootName = Root.Name,
+                RootManagedName = Root.Name,
+                RootLockedFields = Root.LockedFields?.ToArray(),
                 DiscoveryPartial = discoveryPartial,
                 DiscoveryLimitReason = DiscoveryLimitReason,
+                DiscoveryLimits = DiscoveryLimits,
                 Folders = listings
             };
             snapshot.Fingerprint = Fingerprint(snapshot.Folders);
@@ -623,6 +694,7 @@ namespace MediaBrowser.Plugins.TuneIn
                 ContentType = (ChannelMediaContentType)Enum.Parse(typeof(ChannelMediaContentType), item.ContentType),
                 MediaType = (ChannelMediaType)Enum.Parse(typeof(ChannelMediaType), item.MediaType),
                 ImageUrl = item.ImageUrl,
+                LockedFields = item.LockedFields?.ToArray(),
                 ForceUpdate = item.ForceUpdate
             }).ToList()
         };

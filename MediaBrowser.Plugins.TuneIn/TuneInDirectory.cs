@@ -85,6 +85,8 @@ namespace MediaBrowser.Plugins.TuneIn
                 var discoveryScope = Key + ":stations:" + (Value.MaxStationCount?.ToString(CultureInfo.InvariantCulture) ?? "unset")
                     + ":depth:" + Value.TraversalDepthLimit.ToString(CultureInfo.InvariantCulture)
                     + ":music-subgenres-v1:" + (Value.IncludeMusicSubgenres ? "on" : "off");
+                if (!string.IsNullOrEmpty(Value.LibraryLanguage) && Value.LibraryLanguage != "en")
+                    discoveryScope += ":library-language:" + Value.LibraryLanguage;
                 if (!Value.HideRegionalGenres) return discoveryScope;
                 using (var hash = SHA256.Create())
                     return BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(discoveryScope + ":hide-regional-genres"))).Replace("-", "");
@@ -303,6 +305,8 @@ namespace MediaBrowser.Plugins.TuneIn
             ValidateStoredLibraryObservation(value);
             if (value.PodcastEpisodeOrder != null && !new[] { "Latest", "Oldest", "Provider" }.Contains(value.PodcastEpisodeOrder))
                 throw new ArgumentException("Invalid podcast episode order.");
+            if (value.LibraryLanguage != null && !TuneInLocalizationService.IsSupportedLibraryLanguage(value.LibraryLanguage))
+                throw new ArgumentException("Invalid TuneIn library language.");
             ValidateProgressiveSettings(value);
             if (value.ImportDeadlineHours < PluginConfiguration.MinImportDeadlineHours
                 || value.ImportDeadlineHours > PluginConfiguration.MaxImportDeadlineHours)
@@ -454,6 +458,8 @@ namespace MediaBrowser.Plugins.TuneIn
         public string Id { get; set; }
         public string Name { get; set; }
         public string Path { get; set; }
+        public string CanonicalName { get; set; }
+        public string CanonicalPath { get; set; }
         public List<string> AncestorIds { get; set; }
         public bool CanExpand { get; set; }
         public bool CanSelect { get; set; }
@@ -754,7 +760,7 @@ namespace MediaBrowser.Plugins.TuneIn
         }
 
         public async Task<SelectorResult> SelectAsync(string category, string parent, bool refresh, CancellationToken token,
-            TuneInCatalogueSession catalogue = null)
+            TuneInCatalogueSession catalogue = null, string locale = null)
         {
             var snapshot = Snapshot();
             var topicCategory = ConfigurationSnapshot.IsTopicCategory(category);
@@ -763,13 +769,22 @@ namespace MediaBrowser.Plugins.TuneIn
             var root = string.IsNullOrEmpty(parent);
             if (!root && (topicCategory || !ConfigurationSnapshot.ValidId(parent, category)))
                 throw new ArgumentException("Invalid selector parent.");
-            var cacheKey = category + ":" + parent;
+            if (!string.IsNullOrEmpty(locale))
+                locale = TuneInLocalizationStore.NormalizeLocale(locale);
+            if (topicCategory || catalogue != null
+                || locale == "en" || locale?.StartsWith("en-", StringComparison.Ordinal) == true)
+                locale = null;
+            var prefix = category + ":" + (locale ?? "") + ":";
+            var cacheKey = prefix + parent;
+            SelectorResult canonical = null;
+            if (locale != null)
+                canonical = await SelectAsync(category, parent, refresh, token).ConfigureAwait(false);
             SelectorItem parentItem = null;
             lock (gate)
             {
                 if (catalogue == null && !refresh && selectors.TryGetValue(cacheKey, out var cached)) return cached;
                 if (!root)
-                    parentItem = selectors.Where(p => p.Key.StartsWith(category + ":", StringComparison.Ordinal))
+                    parentItem = selectors.Where(p => p.Key.StartsWith(prefix, StringComparison.Ordinal))
                         .SelectMany(p => p.Value.Items).FirstOrDefault(i => i.Id == parent);
                 if (!root && (parentItem == null || parentItem.AncestorIds.Count >= 20))
                     throw new ArgumentException("Load selector ancestry from the root first (maximum depth 20).");
@@ -790,6 +805,8 @@ namespace MediaBrowser.Plugins.TuneIn
             }
             else if (category == "music" && root) request.Parameters["c"] = "music";
             else request.Parameters["id"] = root ? "r0" : parent;
+            if (category == "music" || category == "location" || locale != null)
+                request.Parameters["locale"] = locale ?? "en";
             var doc = await FetchAsync(snapshot, request, token, catalogue).ConfigureAwait(false);
             var rows = doc.Root.Element("body").Descendants("outline").ToList();
             var result = new SelectorResult
@@ -825,6 +842,23 @@ namespace MediaBrowser.Plugins.TuneIn
             }
             result.Items = result.Items.GroupBy(i => i.Id).Select(g => g.First()).ToList();
             result.Warning = omitted ? "Some TuneIn links could not be shown; this branch is incomplete." : null;
+            if (canonical != null)
+            {
+                var translated = result.Items.ToDictionary(item => item.Id, StringComparer.Ordinal);
+                result.Items = canonical.Items.Select(item =>
+                {
+                    translated.TryGetValue(item.Id, out var label);
+                    return new SelectorItem
+                    {
+                        Id = item.Id, Name = label?.Name ?? item.Name, Path = label?.Path ?? item.Path,
+                        CanonicalName = item.Name, CanonicalPath = item.Path, AncestorIds = item.AncestorIds,
+                        CanSelect = item.CanSelect, CanExpand = item.CanExpand, ProviderHub = item.ProviderHub,
+                        TopicRequest = item.TopicRequest
+                    };
+                }).ToList();
+                result.ContainsStationMetadata = canonical.ContainsStationMetadata;
+                result.Warning = result.Warning ?? canonical.Warning;
+            }
             if (catalogue != null)
             {
                 if (omitted) throw new InvalidDataException("TuneIn language validation returned incomplete links.");

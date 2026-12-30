@@ -4,6 +4,7 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Net;
 using MediaBrowser.Model.Channels;
+using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Logging;
 using MediaBrowser.Plugins.TuneIn.Configuration;
 using Moq;
@@ -168,6 +169,112 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             Assert.Throws<InvalidOperationException>(() => channel.ReadCategorySnapshot(snapshot, "talk", CancellationToken.None));
         }
 
+        [Fact]
+        public async Task InventoryAndImportPreserveEditedAndLockedNamesAcrossRefreshes()
+        {
+            var config = new PluginConfiguration { SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true };
+            var directory = new TuneInDirectory(() => config, (_, _) => throw new InvalidOperationException());
+            var snapshot = directory.Snapshot();
+            var library = new Mock<ILibraryManager>();
+            ConfigureLibraryIdentity(library);
+            var channel = new TuneInChannel(directory, library: library.Object);
+            var root = channel.GetCategoryRoot(snapshot, "talk");
+            string Id(string station, string name) => directory.Register(snapshot,
+                new NavigationEntry { Category = "talk", StationId = station, Name = name });
+            var ids = new[] { Id("s1", "Original one"), Id("s2", "Original two"), Id("s3", "Original three") };
+            var stations = ids.Select((id, index) => new MediaBrowser.Controller.Entities.Audio.Audio
+            {
+                InternalId = index + 3, ParentId = 2, ExternalId = id,
+                Name = index == 0 ? "Custom name" : index == 1 ? "Original two" : "Original three",
+                LockedFields = index == 1 ? new[] { MetadataFields.Name } : Array.Empty<MetadataFields>()
+            }).ToArray();
+            var storedRoot = new Folder
+            {
+                InternalId = 2, ParentId = 1, ExternalId = root.Id, Name = "My Talk",
+                LockedFields = new[] { MetadataFields.Name }
+            };
+            library.Setup(api => api.GetItemList(It.IsAny<InternalItemsQuery>(), It.IsAny<CancellationToken>()))
+                .Returns((InternalItemsQuery query, CancellationToken _) => query.IncludeItemTypes?.Contains(nameof(Channel)) == true
+                    ? new BaseItem[] { new Channel { InternalId = 1, Name = "TuneIn" } }
+                    : query.Recursive ? stations.Cast<BaseItem>().ToArray()
+                    : new BaseItem[] { storedRoot });
+            var previous = new TuneInCategorySnapshot
+            {
+                Category = "talk", RootId = root.Id,
+                Folders = new List<TuneInFolderSnapshot> { new TuneInFolderSnapshot
+                {
+                    Id = root.Id,
+                    Items = ids.Select((id, index) => new TuneInItemSnapshot
+                    {
+                        Id = id, Name = new[] { "Original one", "Original two", "Original three" }[index],
+                        Type = "Media", ContentType = "Song", MediaType = "Audio"
+                    }).ToList()
+                } }
+            };
+            var inventory = channel.ReadCategorySnapshot(snapshot, "talk", CancellationToken.None, previous);
+            Assert.True(inventory.PreserveRootName);
+            var observed = inventory.Folders.Single().Items;
+            Assert.True(observed[0].PreserveName);
+            Assert.True(observed[1].PreserveName);
+            Assert.False(observed[2].PreserveName);
+            var staged = await TuneInStagedImport.DiscoverAsync(channel, root,
+                new TuneInCatalogueSession(null, TimeSpan.FromMinutes(1), () => DateTime.UtcNow), CancellationToken.None,
+                (_, __, ___, ____) => Task.FromResult(new ChannelItemResult
+                {
+                    Items = Enumerable.Range(1, 3).Select(index => new ChannelItemInfo
+                    {
+                        Id = Id("s" + index, "Updated " + index), Name = "Updated " + index,
+                        Type = ChannelItemType.Media, ContentType = ChannelMediaContentType.Song,
+                        MediaType = ChannelMediaType.Audio
+                    }).ToList()
+                }),
+                null, null, (_, _) => false);
+            var merged = staged.MergeRetainedCategory("talk", inventory,
+                id => directory.MembershipKey(snapshot, id), false);
+            var result = merged.Folders.Single().Items;
+            Assert.Equal(ids, result.Select(item => item.Id));
+            Assert.Equal(new[] { "Custom name", "Original two", "Updated 3" }, result.Select(item => item.Name));
+            Assert.Equal(new[] { "Updated 1", "Updated 2", "Updated 3" }, result.Select(item => item.ManagedName));
+            Assert.Equal(new[] { MetadataFields.Name }, result[1].LockedFields);
+            var serializer = new System.Xml.Serialization.XmlSerializer(typeof(TuneInCategorySnapshot));
+            using var xml = new StringWriter();
+            serializer.Serialize(xml, merged);
+            var recovered = (TuneInCategorySnapshot)serializer.Deserialize(new StringReader(xml.ToString()));
+            var import = TuneInStagedImport.ForChannel(new[] { root }, new[] { recovered }, CancellationToken.None, null, null);
+            import.Read(null, CancellationToken.None);
+            Assert.Equal(new[] { MetadataFields.Name }, import.Read(root.Id, CancellationToken.None).Items[1].LockedFields);
+            stations[2].Name = "Updated 3";
+            var secondInventory = channel.ReadCategorySnapshot(snapshot, "talk", CancellationToken.None, recovered);
+            Assert.True(secondInventory.Folders.Single().Items[0].PreserveName);
+            Assert.True(secondInventory.Folders.Single().Items[1].PreserveName);
+            Assert.False(secondInventory.Folders.Single().Items[2].PreserveName);
+            stations[2].Name = "Edited after discovery";
+            var beforeImport = channel.ReadCategorySnapshot(snapshot, "talk", CancellationToken.None, recovered);
+            TuneInStagedImport.ReconcileExistingNames(merged, beforeImport);
+            Assert.Equal("My Talk", merged.RootName);
+            Assert.Equal(new[] { MetadataFields.Name }, merged.RootLockedFields);
+            Assert.Equal("Edited after discovery", merged.Folders.Single().Items[2].Name);
+            Assert.Equal("Updated 3", merged.Folders.Single().Items[2].ManagedName);
+            Assert.True(merged.Folders.Single().Items[2].PreserveName);
+            var translatedRoot = new TuneInCategorySnapshot { RootId = root.Id, RootName = "Translated" };
+            channel.ApplyCategoryRootName(snapshot, translatedRoot, beforeImport, CancellationToken.None);
+            Assert.Equal("My Talk", translatedRoot.RootName);
+            library.Verify(api => api.UpdateItem(It.IsAny<BaseItem>(), It.IsAny<BaseItem>(), It.IsAny<ItemUpdateType>()), Times.Never);
+            storedRoot.LockedFields = Array.Empty<MetadataFields>();
+            storedRoot.Name = "Talk";
+            translatedRoot.RootName = "Translated";
+            channel.ApplyCategoryRootName(snapshot, translatedRoot,
+                new TuneInCategorySnapshot { RootName = "Talk" }, CancellationToken.None);
+            Assert.Equal("Translated", storedRoot.Name);
+            library.Verify(api => api.UpdateItem(storedRoot, It.IsAny<BaseItem>(), ItemUpdateType.MetadataEdit), Times.Once);
+            storedRoot.Name = "Concurrent edit";
+            translatedRoot.RootName = "Other translation";
+            channel.ApplyCategoryRootName(snapshot, translatedRoot,
+                new TuneInCategorySnapshot { RootName = "Translated" }, CancellationToken.None);
+            Assert.Equal("Concurrent edit", translatedRoot.RootName);
+            Assert.True(translatedRoot.PreserveRootName);
+        }
+
         [Theory]
         [InlineData(4, false)]
         [InlineData(5, true)]
@@ -202,6 +309,195 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                         new Folder { InternalId = 3, ParentId = 1, ExternalId = root.Id } });
             Assert.Throws<InvalidOperationException>(() => channel.ReadCategorySnapshot(snapshot, "talk", CancellationToken.None,
                 requireExactInventory: true));
+        }
+
+        [Theory]
+        [InlineData("de")]
+        [InlineData("fr-FR")]
+        [InlineData("zh-CN")]
+        [InlineData("zh-TW")]
+        [InlineData("en-GB")]
+        public void LocalizedCommittedTreeRemainsAvailableUntilThatCategoryIsRefreshed(string locale)
+        {
+            var config = new PluginConfiguration
+            { SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true, LibraryLanguage = locale };
+            var directory = new TuneInDirectory(() => config, (_, _) => throw new InvalidOperationException());
+            var snapshot = directory.Snapshot();
+            var channel = new TuneInChannel(directory);
+            var root = channel.GetCategoryRoot(snapshot, "talk");
+            var id = directory.Register(snapshot, new NavigationEntry { Category = "talk", StationId = "s1", Name = "Radio" });
+            var store = new TuneInRefreshStore(Path.Combine(Path.GetTempPath(), $"tunein-locale-{Guid.NewGuid():N}.xml"));
+            try
+            {
+                var checkpoint = new TuneInRefreshCheckpoint
+                {
+                    ConfigurationKey = snapshot.Key,
+                    Categories = new List<TuneInCategorySnapshot> { new TuneInCategorySnapshot
+                    {
+                        Category = "talk", RootId = root.Id, RootName = "Gespräch", LibraryLanguage = locale,
+                        Folders = new List<TuneInFolderSnapshot> { new TuneInFolderSnapshot
+                        {
+                            Id = root.Id, Items = new List<TuneInItemSnapshot> { new TuneInItemSnapshot
+                            { Id = id, Name = "Sender", Type = "Media", ContentType = "Song", MediaType = "Audio" } }
+                        } }
+                    } }
+                };
+                checkpoint.Categories[0].Fingerprint = TuneInStagedImport.Fingerprint(checkpoint.Categories[0].Folders);
+                store.Write(checkpoint);
+                Assert.Equal(locale, Assert.Single(store.Read().Categories).LibraryLanguage);
+                using var refresh = new TuneInRefresh(directory, store, () => channel,
+                    (_, __, ___, ____, _____) => throw new InvalidOperationException(),
+                    (_, __, ___, ____) => throw new InvalidOperationException(), null);
+                Assert.True(refresh.TryGetCommitted(snapshot, root.Id, out var saved));
+                Assert.Equal("Sender", Assert.Single(saved.Items).Name);
+                Assert.True(refresh.TryGetCommitted(snapshot, null, out var roots));
+                Assert.Equal("Gespräch", Assert.Single(roots.Items).Name);
+                config.LibraryLanguage = "en";
+                var pending = directory.Snapshot();
+                Assert.Equal(snapshot.Key, pending.Key);
+                Assert.NotEqual(snapshot.DiscoveryKey, pending.DiscoveryKey);
+                Assert.True(refresh.TryGetCommitted(pending, root.Id, out saved));
+                Assert.Equal("Sender", Assert.Single(saved.Items).Name);
+            }
+            finally { store.Clear(); store.ClearDiscovery(); store.ClearRecovery(); }
+        }
+
+        [Fact]
+        public void CommittedBrowsingUsesCurrentStoredNamesAndRejectsAmbiguousItems()
+        {
+            var directory = new TuneInDirectory(() => new PluginConfiguration(), (_, __) => throw new InvalidOperationException());
+            var library = new Mock<ILibraryManager>();
+            ConfigureLibraryIdentity(library);
+            var channel = new TuneInChannel(directory, library: library.Object);
+            var root = new Folder { InternalId = 2, ParentId = 1, ExternalId = "root" };
+            var station = new MediaBrowser.Controller.Entities.Audio.Audio
+            { InternalId = 3, ParentId = 2, ExternalId = "station", Name = "Later edit", LockedFields = new[] { MetadataFields.Name } };
+            var duplicate = false;
+            library.Setup(api => api.GetItemList(It.IsAny<InternalItemsQuery>(), It.IsAny<CancellationToken>()))
+                .Returns((InternalItemsQuery query, CancellationToken _) =>
+                    query.IncludeItemTypes?.Contains(nameof(Channel)) == true
+                        ? new BaseItem[] { new Channel { InternalId = 1, Name = "TuneIn" } }
+                        : query.ExternalId == "root" ? new BaseItem[] { root }
+                        : duplicate ? new BaseItem[] { station, station } : new BaseItem[] { station });
+            ChannelItemResult Saved() => new ChannelItemResult
+            { Items = new List<ChannelItemInfo> { new ChannelItemInfo { Id = "station", Name = "Old translation" } } };
+            var result = channel.PreserveStoredNames("root", Saved(), CancellationToken.None);
+            Assert.Equal("Later edit", Assert.Single(result.Items).Name);
+            Assert.Equal(new[] { MetadataFields.Name }, result.Items[0].LockedFields);
+            duplicate = true;
+            Assert.Throws<InvalidOperationException>(() => channel.PreserveStoredNames("root", Saved(), CancellationToken.None));
+        }
+
+        [Fact]
+        public async Task LanguageChangeRequiresRefreshAndKeepsImportedIds()
+        {
+            var config = new PluginConfiguration
+            { SchemaVersion = 1, ConfigurationCompleted = true, EnableMusic = true, MusicMode = "all" };
+            var directory = new TuneInDirectory(() => config, (request, _) =>
+                Task.FromResult(XDocument.Parse("<opml><body><outline type='audio' guide_id='s1' text='"
+                    + (request.Parameters.GetValueOrDefault("locale") == "de" ? "Sender" : "Station")
+                    + "'/></body></opml>")));
+            var channel = new TuneInChannel(directory);
+            var store = new TuneInRefreshStore(Path.Combine(Path.GetTempPath(), $"tunein-switch-language-{Guid.NewGuid():N}.xml"));
+            var imports = new List<(string RootId, string RootName, string ItemId, string ItemName)>();
+            try
+            {
+                using var refresh = new TuneInRefresh(directory, store, () => channel,
+                    (c, folder, session, strict, token) => c.GetRefreshChannelItems(folder, session, strict, token),
+                    (_, staged, __, token) =>
+                    {
+                        var root = Assert.Single(staged.Read(null, token).Items);
+                        var item = Assert.Single(staged.Read(root.Id, token).Items);
+                        imports.Add((root.Id, root.Name, item.Id, item.Name));
+                        return Task.CompletedTask;
+                    }, null);
+                refresh.Start("music");
+                await WaitUntilIdle(refresh);
+                Assert.Equal("Completed", refresh.Status().State);
+                Assert.Equal(("Music", "Station"), (imports[0].RootName, imports[0].ItemName));
+                refresh.UpdateConfiguration(() => config.LibraryLanguage = "de");
+                Assert.Single(imports);
+                refresh.Start("music");
+                await WaitUntilIdle(refresh);
+                Assert.Equal("Completed", refresh.Status().State);
+                Assert.Equal(("Musik", "Sender"), (imports[1].RootName, imports[1].ItemName));
+                Assert.Equal((imports[0].RootId, imports[0].ItemId), (imports[1].RootId, imports[1].ItemId));
+                Assert.Equal("de", Assert.Single(store.Read().Categories).LibraryLanguage);
+                refresh.UpdateConfiguration(() => config.LibraryLanguage = "en");
+                Assert.Equal(2, imports.Count);
+                refresh.Start("music");
+                await WaitUntilIdle(refresh);
+                Assert.Equal("Completed", refresh.Status().State);
+                Assert.Equal(("Music", "Station"), (imports[2].RootName, imports[2].ItemName));
+                Assert.Equal((imports[0].RootId, imports[0].ItemId), (imports[2].RootId, imports[2].ItemId));
+            }
+            finally { store.Clear(); store.ClearDiscovery(); store.ClearRecovery(); }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task LanguageChangeAppliesLimitedDiscoveryButNotSkippedLinks(bool skipped)
+        {
+            var config = new PluginConfiguration
+            { SchemaVersion = 1, ConfigurationCompleted = true, EnableTalk = true, MaxStationCount = 5 };
+            var many = false;
+            var directory = new TuneInDirectory(() => config, (request, __) =>
+                Task.FromResult(XDocument.Parse("<opml><body>" + string.Concat(
+                    (many ? Enumerable.Range(1, 6) : new[] { 1, 7 })
+                        .Select(id => $"<outline type='audio' guide_id='s{id}' text='{(request.Parameters.GetValueOrDefault("locale") == "de" ? "Sender" : "Station")} {id}'/>"))
+                    + (many && skipped ? "<outline type='link' text='Bad' URL='https://opml.radiotime.com/Browse.ashx?id=c123&amp;filter=invalid%2Fvalue'/>" : "")
+                    + "</body></opml>")));
+            var channel = new TuneInChannel(directory);
+            var store = new TuneInRefreshStore(Path.Combine(Path.GetTempPath(), $"tunein-limited-language-{Guid.NewGuid():N}.xml"));
+            var imports = new List<Dictionary<string, (string Id, string Name)>>();
+            try
+            {
+                using var refresh = new TuneInRefresh(directory, store, () => channel,
+                    (c, folder, session, strict, token) => c.GetRefreshChannelItems(folder, session, strict, token),
+                    (_, staged, __, token) =>
+                    {
+                        var root = Assert.Single(staged.Read(null, token).Items);
+                        var items = staged.Read(root.Id, token).Items;
+                        var snapshot = directory.Snapshot();
+                        imports.Add(items.ToDictionary(item => directory.Resolve(snapshot, item.Id).StationId,
+                            item => (item.Id, item.Name)));
+                        return Task.CompletedTask;
+                    }, null);
+                refresh.Start("talk");
+                await WaitUntilIdle(refresh);
+                Assert.Equal("Completed", refresh.Status().State);
+                refresh.UpdateConfiguration(() => config.LibraryLanguage = "de");
+                many = true;
+                refresh.Start("talk");
+                await WaitUntilIdle(refresh);
+                Assert.Equal(skipped ? "Partial" : "Limited", refresh.Status().State);
+                Assert.Equal(skipped ? 1 : 2, imports.Count);
+                Assert.Equal(skipped ? "en" : "de", Assert.Single(store.Read().Categories).LibraryLanguage);
+                if (!skipped)
+                {
+                    Assert.Equal("Sender 1", imports[1]["s1"].Name);
+                    Assert.Equal("Station 7", imports[1]["s7"].Name);
+                    Assert.Equal(imports[0]["s1"].Id, imports[1]["s1"].Id);
+                    Assert.Equal(imports[0]["s7"].Id, imports[1]["s7"].Id);
+                    refresh.UpdateConfiguration(() => config.LibraryLanguage = "en");
+                    refresh.Start("talk");
+                    await WaitUntilIdle(refresh);
+                    Assert.Equal("Limited", refresh.Status().State);
+                    Assert.Equal("Station 1", imports[2]["s1"].Name);
+                    Assert.Equal("Station 7", imports[2]["s7"].Name);
+                    var saved = Assert.Single(store.Read().Categories);
+                    Assert.True(saved.UseCommittedBrowsing);
+                    Assert.True(refresh.TryGetCommitted(directory.Snapshot(), saved.RootId, out var browsing));
+                    Assert.Contains(browsing.Items, item => item.Id == imports[0]["s7"].Id);
+                    using var restarted = new TuneInRefresh(directory, store, () => channel,
+                        (_, __, ___, ____, _____) => throw new InvalidOperationException(),
+                        (_, __, ___, ____) => throw new InvalidOperationException(), null);
+                    Assert.True(restarted.TryGetCommitted(directory.Snapshot(), saved.RootId, out browsing));
+                    Assert.Contains(browsing.Items, item => item.Id == imports[0]["s7"].Id);
+                }
+            }
+            finally { store.Clear(); store.ClearDiscovery(); store.ClearRecovery(); }
         }
 
         [Fact]
@@ -428,6 +724,13 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             var snapshot = staged.CreateSnapshot("music");
             Assert.Equal(placements, snapshot.Folders.Sum(folder => folder.Items.Count(item => item.Type == "Media")));
             Assert.Equal(cap.HasValue, snapshot.DiscoveryLimitReason != null);
+            if (cap.HasValue)
+            {
+                var limit = Assert.Single(snapshot.DiscoveryLimits);
+                Assert.Equal("StationCount", limit.Code);
+                Assert.Equal(cap.Value, limit.Value);
+            }
+            else Assert.Empty(snapshot.DiscoveryLimits);
             var import = TuneInStagedImport.ForChannel(new[] { root }, new[] { snapshot }, CancellationToken.None, null, null);
             ReadStagedTree(import, CancellationToken.None);
             import.Verify();
@@ -521,6 +824,43 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
             Assert.True(import.Read("root", CancellationToken.None).Items.Single(item => item.Type == ChannelItemType.Media).ForceUpdate);
             import.Verify();
         }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task RetentionRejectsAmbiguousFolderMembership(bool ambiguousRetainedFolders)
+        {
+            var directory = new TuneInDirectory(() => new PluginConfiguration(), (_, _) => throw new InvalidOperationException());
+            var channel = new TuneInChannel(directory);
+            var root = new ChannelItemInfo { Id = "root", Name = "Music", Type = ChannelItemType.Folder };
+            var retainedIds = ambiguousRetainedFolders ? new[] { "genre:old-1", "genre:old-2" } : new[] { "genre:old" };
+            var discoveredIds = ambiguousRetainedFolders ? new[] { "genre:new" } : new[] { "genre:new-1", "genre:new-2" };
+            var old = new TuneInCategorySnapshot
+            {
+                Category = "music", RootId = root.Id,
+                Folders = new[] { new TuneInFolderSnapshot
+                {
+                    Id = root.Id,
+                    Items = retainedIds.Select(id => new TuneInItemSnapshot
+                    { Id = id, Name = "Genre", Type = "Folder", ContentType = "Song", MediaType = "Audio" }).ToList()
+                } }.Concat(retainedIds.Select(id => new TuneInFolderSnapshot { Id = id })).ToList()
+            };
+            var staged = await TuneInStagedImport.DiscoverAsync(channel, root,
+                new TuneInCatalogueSession(null, TimeSpan.FromMinutes(1), () => DateTime.UtcNow), CancellationToken.None,
+                (id, _, _, _) => Task.FromResult(new ChannelItemResult
+                {
+                    Items = id == root.Id
+                        ? discoveredIds.Select(folder => new ChannelItemInfo
+                        { Id = folder, Name = "Genre", Type = ChannelItemType.Folder }).ToList()
+                        : new List<ChannelItemInfo>()
+                }),
+                null, null, (_, _) => false);
+
+            var error = Assert.Throws<InvalidOperationException>(() =>
+                staged.MergeRetainedCategory("music", old, id => id.Split(':')[0], false));
+            Assert.Contains("ambiguous", error.Message);
+        }
+
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
@@ -1390,12 +1730,18 @@ namespace MediaBrowser.Plugins.TuneIn.Tests
                     await WaitUntilIdle(refresh);
                     Assert.Equal("Limited", refresh.Status().State);
                     Assert.Contains("depth limit 5", refresh.Status().Categories.Single().LimitReason);
+                    var limit = Assert.Single(refresh.Status().Categories.Single().Limits);
+                    Assert.Equal("TraversalDepth", limit.Code);
+                    Assert.Equal(5, limit.Value);
                     Assert.True(store.Read().Categories.Single(category => category.Category == "music").MusicSubgenres);
                 }
                 using var restarted = Create();
                 var music = restarted.Status().Categories.Single(category => category.Category == "music");
                 Assert.Equal("Limited (imported)", music.State);
                 Assert.StartsWith("TuneIn traversal depth limit 5", music.LimitReason);
+                var persistedLimit = Assert.Single(music.Limits);
+                Assert.Equal("TraversalDepth", persistedLimit.Code);
+                Assert.Equal(5, persistedLimit.Value);
             }
             finally { File.Delete(path); }
         }

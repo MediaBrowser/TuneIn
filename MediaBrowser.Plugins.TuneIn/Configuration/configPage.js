@@ -1,4 +1,4 @@
-define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-checkbox', 'emby-scroller', 'emby-select'], function (BaseView, loading, $) {
+define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-checkbox', 'emby-scroller', 'emby-select', 'globalize', 'configurationpage?name=tuneinlocalization'], function (BaseView, loading, $, input, button, checkboxControl, scroller, selectControl, globalize, localization) {
     'use strict';
     var pluginId = '10b82431-f939-4507-a8e2-9509dd3fd6ae';
     var categories = [
@@ -22,7 +22,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         'EnableLocalRadio', 'EnableMusic', 'EnableLanguage', 'EnableLocation', 'EnableTalk',
         'EnableSports', 'EnablePodcasts', 'EnableFavorites', 'Languages', 'Locations', 'Music',
         'LocalCities', 'LanguageMode', 'LocationMode', 'MusicMode', 'TalkMode', 'TalkIds',
-        'SportsMode', 'SportsIds', 'PodcastsMode', 'PodcastIds', 'LocalMode', 'IncludeMusicSubgenres'
+        'SportsMode', 'SportsIds', 'PodcastsMode', 'PodcastIds', 'LocalMode', 'IncludeMusicSubgenres', 'LibraryLanguage'
     ];
     var progressiveSettings = [
         ['ProgressiveFirstEntries', '.progressiveFirstEntries', 10000, 50, 'first pass entries'],
@@ -98,6 +98,14 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         importContents: 'Listings served: station entries {stationsServed} / {stationsTotal}; subfolder entries {foldersServed} / {foldersTotal}. Still in unserved listings: station entries {stationsPending}; subfolder entries {foldersPending}.',
         importLastFolder: ' Last newly served folder: station entries {stations}; subfolder entries {folders}.',
         importWarning: ' Entries can repeat across folders; served does not mean stored in Emby.',
+        unreadablePacks: {
+            one: '{count} saved pack could not be safely read or verified (for example, because an entry is linked, inaccessible, corrupt or from an older plugin version). They are not listed and may prevent new captures; use Delete all packs or remove the entry after checking it.',
+            other: '{count} saved packs could not be safely read or verified (for example, because an entry is linked, inaccessible, corrupt or from an older plugin version). They are not listed and may prevent new captures; use Delete all packs or remove the entry after checking it.'
+        },
+        futureDatedPacks: {
+            one: '{count} saved pack has a capture time in the future. Check the Emby server clock. These packs remain available and count toward storage limits; they expire seven days after their capture time.',
+            other: '{count} saved packs have a capture time in the future. Check the Emby server clock. These packs remain available and count toward storage limits; they expire seven days after their capture time.'
+        },
         pendingFolder: '[{reference}] {path}: station entries {stations}; subfolder entries {folders}',
         pendingOmitted: 'Additional folder details omitted: {count}',
         skippedLinks: { one: '. {count} malformed catalog link skipped', other: '. {count} malformed catalog links skipped' },
@@ -126,6 +134,18 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         artworkCheckedDeferred: 'Automatic artwork checks deferred. Last checked: {time}. Results may have changed since then.',
         selectorLoadHttpError: 'Could not load choices from TuneIn (HTTP {code}). Retry this branch.',
         selectorLoadError: 'Could not load choices from TuneIn. Retry this branch.',
+        selectorIncomplete: 'Some TuneIn links could not be shown; this branch is incomplete.',
+        savedLabelsUnavailable: 'Some saved choices could not be translated. Showing their saved names.',
+        browsingNotConfigured: 'The TuneIn catalog refresh is unavailable until Global Settings have been reviewed and saved.',
+        lockSaving: 'Saving and locking settings...',
+        lockUpdating: 'Updating settings lock...',
+        lockMaintenance: 'Settings cannot be changed while maintenance is active.',
+        lockRefresh: 'Settings cannot be changed while catalog refresh is active.',
+        lockUnavailable: 'Settings are unavailable until refresh status is available.',
+        lockReading: 'Reading settings lock...',
+        lockChangeFailed: 'Could not change the settings lock. Checking the server again.',
+        lockConfirmFailed: 'Could not confirm the settings lock. Reopen this page to retry.',
+        lockReadFailed: 'Could not read the settings lock. Retrying automatically.',
         ready: 'Ready: {description}',
         needed: 'Needed: {description}',
         overall: ' - Overall: {status}',
@@ -175,6 +195,10 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         'Correct the discovery deadline to a value from 2 to 48 hours before refreshing': 'Correct the discovery deadline to a value from 2 to 48 hours before refreshing',
         'Correct Max Station Count to blank or a value from 5 to 10000 before refreshing': 'Correct Max Station Count to blank or a value from 5 to 10000 before refreshing',
         'Correct consecutive HTTP 429 retries to a value from 0 to 10 before refreshing': 'Correct consecutive HTTP 429 retries to a value from 0 to 10 before refreshing',
+        'Needs refresh (music subgenre setting changed)': 'Needs refresh (music subgenre setting changed)',
+        'Incomplete (language unchanged)': 'Incomplete (language unchanged)',
+        'Correct maximum simultaneous catalog requests to a value from 1 to 4 before refreshing': 'Correct maximum simultaneous catalog requests to a value from 1 to 4 before refreshing',
+        'Correct HTTP 403 retries to a value from 1 to 20 before refreshing': 'Correct HTTP 403 retries to a value from 1 to 20 before refreshing',
         'Select Refresh all enabled categories to build the catalog baseline first': 'Select Refresh all enabled categories to build the catalog baseline first'
     };
     var categoryLabels = {
@@ -192,11 +216,230 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         'Waiting for TuneIn catalog response': 'Waiting for TuneIn catalog response',
         'Waiting for TuneIn retry delay': 'Waiting for TuneIn retry delay'
     };
-    // The catalog is English until translated catalogs are provided; number formatting follows the host locale.
+    var englishTables = {
+        messages: messages,
+        stateLabels: stateLabels,
+        categoryLabels: categoryLabels,
+        activityLabels: activityLabels
+    };
+    var englishCatalog;
+    var activeLocalization;
+
+    function setLocalization(context) {
+        activeLocalization = context;
+        function translatedTable(name) {
+            var result = {};
+            Object.keys(englishTables[name]).forEach(function (key) {
+                var original = englishTables[name][key];
+                if (typeof original === 'string') {
+                    result[key] = context ? context.text(name + '.' + key) : original;
+                } else {
+                    result[key] = {};
+                    var forms = Object.keys(original);
+                    if (context) context.forms(name + '.' + key).forEach(function (form) {
+                        if (forms.indexOf(form) < 0) forms.push(form);
+                    });
+                    forms.forEach(function (form) {
+                        result[key][form] = context ? context.text(name + '.' + key + '.' + form) : original[form];
+                    });
+                }
+            });
+            return result;
+        }
+        messages = translatedTable('messages');
+        stateLabels = translatedTable('stateLabels');
+        categoryLabels = translatedTable('categoryLabels');
+        activityLabels = translatedTable('activityLabels');
+        messagePluralRules = context ? { select: context.pluralForm } :
+            (typeof Intl.PluralRules === 'function' ? new Intl.PluralRules('en') :
+                { select: function (value) { return value === 1 ? 'one' : 'other'; } });
+    }
+
+    function currentLocale() {
+        var value;
+        try {
+            value = globalize && typeof globalize.getCurrentLocale === 'function'
+                ? globalize.getCurrentLocale() : null;
+        } catch (error) {
+            console.error('Unable to read the Emby interface language.', error);
+        }
+        if (!value && document.documentElement) value = document.documentElement.lang;
+        if (!value && typeof navigator !== 'undefined') value = navigator.language;
+        value = typeof value === 'string' ? value.trim().replace(/_/g, '-') : '';
+        return /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/i.test(value) ? value : 'en';
+    }
+
+    function loadLocalization(instance, generation) {
+        var locale = currentLocale();
+        var timeout;
+        function getCatalog(name, bundled) {
+            return ApiClient.ajax({
+                type: 'GET', dataType: 'json',
+                url: ApiClient.getUrl('TuneIn/Localization/' + encodeURIComponent(name),
+                    bundled ? { Bundled: true } : {})
+            });
+        }
+        var deadline = new Promise(function (_, reject) {
+            timeout = setTimeout(function () { reject(new Error('Translation loading timed out.')); }, 5000);
+        });
+        var english = getCatalog('en', true);
+        var bundled = getCatalog(locale, true);
+        var installed = getCatalog(locale, false).then(function (catalog) {
+            return { catalog: catalog };
+        }, function (error) {
+            return { error: error };
+        });
+        return Promise.race([Promise.all([english, bundled, installed]), deadline]).then(function (catalogs) {
+            if (generation !== instance.localizationGeneration) return false;
+            if (!catalogs[0] || catalogs[0].schemaVersion !== 1 || catalogs[0].locale !== 'en' ||
+                !catalogs[0].strings || !catalogs[1] || catalogs[1].schemaVersion !== 1 || !catalogs[1].strings)
+                throw new Error('Invalid TuneIn localization response.');
+            englishCatalog = catalogs[0].strings;
+            localization.validateCatalog(englishCatalog, catalogs[1].strings);
+            var override = catalogs[2].catalog;
+            var overrideError = catalogs[2].error;
+            if (override && (override.schemaVersion !== 1 || !override.strings)) {
+                overrideError = new Error('Invalid installed translation catalog.');
+                override = null;
+            }
+            if (override) {
+                try {
+                    localization.validateCatalog(englishCatalog, override.strings);
+                } catch (error) {
+                    overrideError = error;
+                    override = null;
+                }
+            }
+            var strings = Object.assign({}, catalogs[1].strings, override ? override.strings : {});
+            var context = localization.createContext(englishCatalog, strings, locale);
+            setLocalization(context);
+            var skipped = context.renderStatic(instance.view);
+            if (skipped.length) console.error('TuneIn could not localize some changed dashboard labels.', skipped);
+            var notice = instance.view.querySelector('.tuneInLocalizationNotice');
+            var resolved = override && override.locale || catalogs[1].locale;
+            var noticeText = !/^en(?:-|$)/i.test(locale) && /^en(?:-|$)/i.test(resolved || '')
+                ? localization.missingTranslationNotice(locale, context.text('localization.missingTranslation')) : '';
+            if (overrideError) {
+                console.error('Unable to load installed TuneIn translations; using bundled translations.', overrideError);
+                noticeText += (noticeText ? ' ' : '') + context.text('localization.overrideUnavailable');
+            }
+            notice.hidden = !noticeText;
+            notice.textContent = noticeText;
+            return true;
+        }).catch(function (error) {
+            if (generation !== instance.localizationGeneration) return false;
+            console.error('Unable to load TuneIn translations; using English.', error);
+            setLocalization(null);
+            if (englishCatalog) localization.createContext(englishCatalog, {}, 'en').renderStatic(instance.view);
+            var notice = instance.view.querySelector('.tuneInLocalizationNotice');
+            notice.textContent = 'Could not load TuneIn translations. The panel is shown in English.';
+            notice.hidden = false;
+            return true;
+        }).finally(function () { clearTimeout(timeout); });
+    }
+
+    function localizationText(key, fallback, fields) {
+        return activeLocalization ? activeLocalization.text('localization.' + key, fields) :
+            interpolateMessage(fallback, fields);
+    }
+
+    var displayTextKeys = {
+        "By Language": "display.a646a59522b960445d00",
+        "By Location": "display.26a6b7d89c9cc88a73ec",
+        "Music Genres": "display.86dc7495f145e28e3c28",
+        "Talk Topics": "display.1d02295c034426e52b4c",
+        "Sports & Leagues": "display.1f64e52046da29d1e875",
+        "Podcast Topics": "display.e8f56d920a3aab962715",
+        "Local Cities and Regions": "display.3ba07abdf64933c2c53b",
+        "All": "display.a52ace420f2175d08b15",
+        "Selected only": "display.e624c53041d062c32bcc",
+        "Latest discovery (filtered)": "display.2388acb2073d6cc83b50",
+        "In Emby": "display.ebc792edb749a97e680e",
+        "Not in latest discovery": "display.ea37dbfe1cffd830216c",
+        "Schedule: Off": "display.ed8938538ec1e8a82885",
+        "Every 6 hours": "display.7baa20dcbad6f74b3acb",
+        "Every 12 hours": "display.9a289972dd1e2235e1b2",
+        "Daily": "display.b36c2611dcdfa190ede8",
+        "Weekly": "display.2975132481a7a6957cfa",
+        "Every 30 days": "display.a9d791c2cc2eac1e6982",
+        "Select Items for Delete": "display.8e0e3b18d8f42f0834ad",
+        "Delete Selected Items": "display.88176c1ea4f4fd7e3581",
+        "Cancel": "display.19766ed6ccb2f4a32778",
+        "Add": "display.9fd728c66c9a256b1214",
+        "Retry": "display.942087cc2d41e01304b7",
+        "Refresh": "display.0e91610117029a62a478",
+        "Refreshing": "display.f92e2ad582c0e13f47db",
+        "Station filtering enabled": "display.27d3ff45f194755a255f",
+        "Enable TuneIn Station Filtering": "display.e1af8fa42530280ad232",
+        "An eligible category is enabled": "display.0845987fcd82ca176a59",
+        "Enable an eligible audio category": "display.5bddcdd168cc0dab1317",
+        "Category requirements configured": "display.0a15c20294c56121cd3f",
+        "Complete the category requirements below": "display.3f8f9e4860c282712edd",
+        "Settings saved": "display.74a7f53bad3999738fb6",
+        "Save your settings": "display.bb446b5f50a84afdfc4e",
+        "TuneIn channel registered": "display.a5e4c11569fd00137afb",
+        "TuneIn channel not registered yet; restart Emby and check plugin registration": "display.1b766aa97e56c04a7bff",
+        "Waiting to check TuneIn channel registration": "display.dac38735deac4e50b54a",
+        "First catalog refresh completed": "display.9c108dbd43d337d5add9",
+        "Complete the first catalog refresh": "display.6b4a50cdcc5f4f3f7fba",
+        "Waiting to check the first catalog refresh": "display.d7610514560ed86ed027",
+        "Not checked": "display.d16948e73a6800900e89",
+        "Not recorded": "display.b37c7879f6c359f633ed",
+        "Add at least one enabled saved city or region for Local Radio, or choose coordinates.": "display.2314b2cafdd72751b47c",
+        "Choose coordinates or regions for Local Radio.": "display.094ecf8ead0ee475b8ff",
+        "Enter finite latitude (-90..90), longitude (-180..180), separated by a comma.": "display.366754060a8035755ee0",
+        "Enter a TuneIn username for My Favorites.": "display.138ce43db4f9a08d4d8d"
+    };
+
+    function displayText(value) {
+        return activeLocalization && Object.prototype.hasOwnProperty.call(displayTextKeys, value)
+            ? activeLocalization.text(displayTextKeys[value]) : value;
+    }
+
+    function localizedText(key, fallback, fields) {
+        return activeLocalization ? activeLocalization.text(key, fields) : interpolateMessage(fallback, fields);
+    }
+    var statusSuffixKeys = {
+        '; automatic interruption retry limit reached': "inline.8a7f2ed8e1ea72e8ecca",
+        ' (TuneIn rate limit reached; wait before retrying or increase the API request interval)': "inline.851eaaa44b23e7080b74",
+        ' (maximum rate-limit wait per refresh exceeded; retry later or increase the limit)': "inline.d91be226e985fd3180f1"
+    };
+    var serverMessageKeys = {
+        'The saved DiagnosticsIssueRepository setting is invalid. Correct its GitHub owner/repo value before reporting. Local capture and download are still available.': "inline.baaf714377faf5e58577",
+        'No reporting repository is configured. Choose and save a GitHub issue repository in settings. Local capture and download are still available.': "inline.ea3e448e4902f13b20ff",
+        'The diagnostic storage operation failed because private storage could not be verified or accessed. Check its permissions, parent directory, available space and filesystem support. Existing permissions are not changed; remove unsafe or unreadable entries only after checking them.': "inline.87e005f726d00cd0ba29",
+        'The artwork folder is a symbolic link or reparse point.': "inline.b333657a15b4d4c92c59",
+        'Import needs reconciliation': "inline.4a0b540f473008630fd2",
+        'Emby inventory service unavailable': "inline.2a2d06dca7553c582adb",
+        'Emby inventory read failed; check server log': "inline.e814ea1071b380c063a1",
+        'No verified generated entries were found in the selected cleanup scope.': "inline.a876b70111733835a70a",
+        'Stopping cleanup; current removals must finish.': "inline.5173b3a15a2a38f8c63b",
+        'Cleanup stopped before completing. Review the server log and preview again if needed.': "inline.abe1e717e5f4274809e7",
+        'Cleanup stopped. Removed entries cannot be restored by stopping. Preview again to remove remaining entries. Run Refresh all enabled categories to rebuild the catalog.': "inline.644a0e5306a257b14d8f",
+        'Cleanup stopped. Removed entries cannot be restored by stopping. Preview again to remove remaining entries. Other category snapshots were retained. A refresh can recreate enabled categories.': "inline.199e54f6913b76f52de9",
+        'Run Refresh all enabled categories to rebuild the catalog.': "inline.006a08b57655e4a32143",
+        'Other category snapshots were retained. A refresh can recreate enabled categories.': "inline.63f956bf5e4a92d5b1e9",
+        'No compatible baseline was retained. Run Refresh all enabled categories to rebuild the catalog.': "inline.dfa49aaaaf4e88b017c2",
+        'Station entry removed, but the retained snapshot could not be updated. Review the server log.': "inline.fd7915f1d081669d4e8b",
+        'Station removal stopped. Review the server log.': "inline.0361d65e11364c62f681",
+        'Only the referenced station entry was removed. Future discovery may add it again; no exclusion was saved.': "inline.b649cb3c7def481a21af",
+        'Station entry was not removed; its retained snapshot is unchanged.': "inline.b9348e5ea9fe4e5a2410"
+    };
+    function serverMessageText(value) {
+        if (!value) return value;
+        if (Object.prototype.hasOwnProperty.call(serverMessageKeys, value))
+            return localizedText(serverMessageKeys[value], value);
+        var unverified = /^(\d+) unverified entries will be left alone\.$/.exec(value);
+        if (unverified)
+            return localizedText("inline.907ce5b9ab84839d481f", '{count} unverified entries will be left alone.', { count: unverified[1] });
+        return value;
+    }
+
     var messagePluralRules = typeof Intl.PluralRules === 'function'
         ? new Intl.PluralRules('en') : { select: function (value) { return value === 1 ? 'one' : 'other'; } };
     function formattedNumber(value, options) {
-        return new Intl.NumberFormat(undefined, options).format(value);
+        return activeLocalization ? activeLocalization.number(value, options) :
+            new Intl.NumberFormat(undefined, options).format(value);
     }
     function interpolateMessage(template, fields) {
         return template.replace(/\{(\w+)\}/g, function (match, name) {
@@ -210,7 +453,18 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         return interpolateMessage(template, fields);
     }
     function statusLabel(value) {
-        return value && (Object.prototype.hasOwnProperty.call(stateLabels, value) ? stateLabels[value] : value);
+        if (!value) return value;
+        if (Object.prototype.hasOwnProperty.call(stateLabels, value)) return stateLabels[value];
+        var result = value;
+        var timedOut = /^Timed out during (.+?); not retried automatically/.exec(result);
+        if (timedOut)
+            result = localizedText("inline.fcfadd278dcfc1c00b71", 'Timed out during {phase}; not retried automatically', { phase: statusLabel(timedOut[1]) })
+                + result.substring(timedOut[0].length);
+        Object.keys(statusSuffixKeys).forEach(function (suffix) {
+            if (result.slice(-suffix.length) === suffix)
+                result = statusLabel(result.slice(0, -suffix.length)) + localizedText(statusSuffixKeys[suffix], suffix);
+        });
+        return result;
     }
     function storedLibraryLabel(value) {
         return value === 'matched' ? messages.storedLibraryMatched :
@@ -226,9 +480,32 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         var match = /^Importing only (.+)$/.exec(value);
         return match ? formatMessage('importingOnly', { category: categoryLabel(match[1]) }) : value;
     }
+    function limitReasonLabel(reason, limits) {
+        if (!reason) return '';
+        if (Array.isArray(limits) && limits.length) {
+            var labels = limits.map(function (limit) {
+                if (!limit || !Number.isInteger(limit.Value) || limit.Value < 0) return null;
+                if (limit.Code === 'StationCount')
+                    return localizedText("inline.c06ad8616ac44890af10", 'Max Station Count {count} reached (per top-level category)', { count: formattedNumber(limit.Value) });
+                if (limit.Code === 'TraversalDepth')
+                    return localizedText("inline.ccecff56f279b8e0967d", 'TuneIn traversal depth limit {depth} reached (including pagination)', { depth: formattedNumber(limit.Value) });
+                return null;
+            });
+            return labels.every(Boolean) ? labels.join('; ') : reason;
+        }
+        return String(reason).split('; ').map(function (part) {
+            var station = /^Max Station Count (\d+) reached \(per top-level category\)$/.exec(part);
+            if (station)
+                return localizedText("inline.c06ad8616ac44890af10", 'Max Station Count {count} reached (per top-level category)', { count: station[1] });
+            var depth = /^TuneIn traversal depth limit (\d+) reached \(including pagination\)$/.exec(part);
+            if (depth)
+                return localizedText("inline.ccecff56f279b8e0967d", 'TuneIn traversal depth limit {depth} reached (including pagination)', { depth: depth[1] });
+            return part;
+        }).join('; ');
+    }
     function localDate(value) {
         var date = new Date(value);
-        return isFinite(date.getTime()) ? date.toLocaleString() : value;
+        return isFinite(date.getTime()) ? date.toLocaleString(activeLocalization ? activeLocalization.locale : undefined) : value;
     }
 
     function showProgressivePacing(instance) {
@@ -238,7 +515,8 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
 
     function filteringSnapshot(config) {
         return filteringSettings.map(function (key) {
-            return key === 'IncludeMusicSubgenres' ? config[key] !== false : config[key];
+            return key === 'IncludeMusicSubgenres' ? config[key] !== false
+                : key === 'LibraryLanguage' ? (config[key] || 'en') : config[key];
         });
     }
 
@@ -316,7 +594,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         if (invalid) input.setAttribute('aria-invalid', 'true');
         else input.removeAttribute('aria-invalid');
         feedbackMessage(view.querySelector('.diagnosticsDestinationStatus'), invalid
-            ? 'Invalid GitHub repository. Enter a valid owner/repo, or choose another destination.'
+            ? localizedText("inline.90ac991b5e5947f05907", 'Invalid GitHub repository. Enter a valid owner/repo, or choose another destination.')
             : '', invalid);
         return !invalid;
     }
@@ -330,7 +608,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         state.destinationPending = pending;
         state.listVersion++;
         diagnosticsClearPreview(instance);
-        diagnosticsMessage(instance, pending ? 'Save the repository, then select the pack again to review the draft.' : '');
+        diagnosticsMessage(instance, pending ? localizedText("inline.02bb6b5e512910f4e732", 'Save the repository, then select the pack again to review the draft.') : '');
     }
 
     function diagnosticsSetDestination(instance, value) {
@@ -353,7 +631,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         state.listVersion++;
         diagnosticsClearPreview(instance);
         diagnosticsRepositoryControls(instance);
-        feedbackMessage(status, 'Saving the reporting repository...');
+        feedbackMessage(status, localizedText("inline.2b50b91d96fa20978259", 'Saving the reporting repository...'));
         return diagnosticsRequest('/Repository', { Repository: value, ExpectedRepository: diagnosticsSavedRepository(instance) })
             .then(function (result) {
                 if (!diagnosticsCurrent(instance, state) || instance.config !== config) return;
@@ -361,12 +639,12 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
                 if (instance.savedFilteringConfig) instance.savedFilteringConfig.DiagnosticsIssueRepository = value || null;
                 state.destinationPending = diagnosticsDestinationPending(instance);
                 diagnosticsApplyList(instance, result);
-                feedbackMessage(status, 'Repository saved. Other settings and the settings lock were not changed.');
+                feedbackMessage(status, localizedText("inline.fe36b9524b2927235bbc", 'Repository saved. Other settings and the settings lock were not changed.'));
                 if (!state.storageError && !state.reportingError)
-                    diagnosticsMessage(instance, 'Select the pack again to review the draft for the saved repository.');
+                    diagnosticsMessage(instance, localizedText("inline.0ab83bee535fecf5aaed", 'Select the pack again to review the draft for the saved repository.'));
             }).catch(function () {
                 if (diagnosticsCurrent(instance, state))
-                    feedbackMessage(status, 'Could not save the repository. It may have been changed in another session; reload the page and try again.', true);
+                    feedbackMessage(status, localizedText("inline.4500896096aeaa2a834f", 'Could not save the repository. It may have been changed in another session; reload the page and try again.'), true);
             }).finally(function () {
                 if (!diagnosticsCurrent(instance, state)) return;
                 state.repositorySaving = false;
@@ -389,7 +667,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         state.destinationPending = diagnosticsDestinationPending(instance);
         diagnosticsRepositoryControls(instance);
         feedbackMessage(instance.view.querySelector('.diagnosticsRepositorySaveStatus'),
-            'The saved repository was changed in another session and is now ' + (saved || 'not configured') + '.');
+            localizedText("inline.07be2228bef2bd26e73f", 'The saved repository was changed in another session and is now {repository}.', { repository: saved || localizedText("inline.9f33f06843e745c0bda6", 'not configured') }));
     }
 
     function diagnosticsClearDraftLink(instance) {
@@ -443,9 +721,9 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         view.querySelector('.diagnosticsDraftDetails').hidden = false;
         view.querySelector('.diagnosticsRepository').textContent = pack.Repository || state.repository || 'Unavailable';
         view.querySelector('.diagnosticsPackHint').textContent = pack.PublicNavigationIncluded
-            ? 'This pack includes public navigation details.' : 'This pack excludes public navigation details.';
+            ? localizedText("inline.1c70657ff78a907a9805", 'This pack includes public navigation details.') : localizedText("inline.7f817c03205b8e37d24e", 'This pack excludes public navigation details.');
         if (pack.ReportingError || state.reportingError)
-            diagnosticsMessage(instance, 'Reporting requires a valid GitHub owner/repo in DiagnosticsIssueRepository. Choose and save a destination above; local capture and download remain available.', true);
+            diagnosticsMessage(instance, localizedText("inline.326dc93c64fab255a7fc", 'Reporting requires a valid GitHub owner/repo in DiagnosticsIssueRepository. Choose and save a destination above; local capture and download remain available.'), true);
         diagnosticsControls(instance);
     }
 
@@ -464,12 +742,8 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         var futureDated = typeof result.FutureDatedPacks === 'number' && result.FutureDatedPacks > 0 ? result.FutureDatedPacks : 0;
         var warning = view.querySelector('.diagnosticsPackWarning');
         var warnings = [];
-        if (unreadable) warnings.push(
-            unreadable + (unreadable === 1 ? ' saved pack' : ' saved packs') +
-                ' could not be safely read or verified (for example, because an entry is linked, inaccessible, corrupt or from an older plugin version). They are not listed and may prevent new captures; use Delete all packs or remove the entry after checking it.');
-        if (futureDated) warnings.push(
-            futureDated + (futureDated === 1 ? ' saved pack has' : ' saved packs have') +
-                ' a capture time in the future. Check the Emby server clock. These packs remain available and count toward storage limits; they expire seven days after their capture time.');
+        if (unreadable) warnings.push(formatMessage('unreadablePacks', { count: formattedNumber(unreadable) }, unreadable));
+        if (futureDated) warnings.push(formatMessage('futureDatedPacks', { count: formattedNumber(futureDated) }, futureDated));
         warning.textContent = warnings.join(' ');
         warning.hidden = !warnings.length;
         diagnosticsSyncSavedRepository(instance, result);
@@ -479,7 +753,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             ? formatMessage('diagnosticLatest', { details: [latest.Category, statusLabel(latest.State),
                 latest.StartedUtc && localDate(latest.StartedUtc)].filter(Boolean).join(' - ') }) +
                 (latest.Busy ? messages.activeSnapshot : '')
-            : 'No refresh is available to capture.';
+            : localizedText("inline.cb07bccc6e204e8e171b", 'No refresh is available to capture.');
         var selected = state.preview ? state.preview.Id : select.value;
         var matching = state.packs.find(function (item) { return item.Id === selected; });
         if (state.preview && (!matching || matching.Revision !== state.preview.Revision ||
@@ -491,7 +765,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         select.textContent = '';
         var placeholder = document.createElement('option');
         placeholder.value = '';
-        placeholder.textContent = state.packs.length ? 'Select a saved pack' : 'No saved diagnostic packs';
+        placeholder.textContent = state.packs.length ? localizedText("inline.7d8585aa6d1c5b44c3df", 'Select a saved pack') : localizedText("inline.6d6cc7ae99b12cb77dbb", 'No saved diagnostic packs');
         select.appendChild(placeholder);
         state.packs.forEach(function (item) {
             var option = document.createElement('option');
@@ -503,9 +777,11 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         select.value = selected || '';
         view.querySelector('.diagnosticsRepository').textContent = state.repository || 'Unavailable';
         if (state.storageError)
-            diagnosticsMessage(instance, state.storageError, true);
+            diagnosticsMessage(instance, result.StorageErrorCode === 'StorageUnavailable'
+                ? localizedText("inline.87e005f726d00cd0ba29", state.storageError)
+                : result.StorageErrorCode ? state.storageError : serverMessageText(state.storageError), true);
         else if (state.reportingError)
-            diagnosticsMessage(instance, 'Reporting requires a valid GitHub owner/repo in DiagnosticsIssueRepository. Choose and save a destination above; local capture and download remain available.', true);
+            diagnosticsMessage(instance, localizedText("inline.326dc93c64fab255a7fc", 'Reporting requires a valid GitHub owner/repo in DiagnosticsIssueRepository. Choose and save a destination above; local capture and download remain available.'), true);
         else if (oldStorageError) diagnosticsMessage(instance, '');
         diagnosticsControls(instance);
     }
@@ -521,7 +797,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             diagnosticsApplyList(instance, result);
         }).catch(function () {
             if (diagnosticsCurrent(instance, state) && version === state.listVersion)
-                diagnosticsMessage(instance, 'Shareable diagnostics are unavailable. Check administrator access and try reopening the page.', true);
+                diagnosticsMessage(instance, localizedText("inline.141fd7d6aab70b5d0246", 'Shareable diagnostics are unavailable. Check administrator access and try reopening the page.'), true);
         }).finally(function () {
             if (!diagnosticsCurrent(instance, state)) return;
             state.listPending = false;
@@ -540,14 +816,14 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
                 instance.view.querySelector('.diagnosticsPacks').value !== id) return;
             var item = state.packs.find(function (entry) { return entry.Id === id; });
             if (!item || pack.Id !== id || pack.Revision !== item.Revision || (pack.Repository || null) !== state.repository) {
-                diagnosticsMessage(instance, 'The pack or reporting destination changed. Refresh the list and review again.', true);
+                diagnosticsMessage(instance, localizedText("inline.5900cf9fbaa5c448c46b", 'The pack or reporting destination changed. Refresh the list and review again.'), true);
                 diagnosticsLoad(instance);
                 return;
             }
             diagnosticsShowPreview(instance, pack);
         }).catch(function () {
             if (diagnosticsCurrent(instance, state) && version === state.previewVersion)
-                diagnosticsMessage(instance, 'Could not load the diagnostic pack. Select it again to retry.', true);
+                diagnosticsMessage(instance, localizedText("inline.087ba4a8685e6fb4aa64", 'Could not load the diagnostic pack. Select it again to retry.'), true);
         });
     }
 
@@ -557,7 +833,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         state.busy = true;
         state.listVersion++;
         diagnosticsControls(instance);
-        diagnosticsMessage(instance, 'Capturing a redacted snapshot...');
+        diagnosticsMessage(instance, localizedText("inline.db5cfe8e5edca8997906", 'Capturing a redacted snapshot...'));
         var data = { RunId: state.latest.RunId, IncludePublicNavigation: instance.view.querySelector('.diagnosticsPublic').checked };
         return diagnosticsRequest('/Capture', data).then(function (pack) {
             if (!diagnosticsCurrent(instance, state)) return;
@@ -566,11 +842,11 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             state.hasStoredPacks = true;
             diagnosticsShowPreview(instance, pack);
             diagnosticsMessage(instance, pack.ReportingError || state.reportingError
-                ? 'Redacted pack saved locally. Configure an approved DiagnosticsIssueRepository to enable reporting; download remains available.'
-                : 'Redacted pack saved locally. Review it before sharing.', !!(pack.ReportingError || state.reportingError));
+                ? localizedText("inline.4e6a07523e527ca41160", 'Redacted pack saved locally. Configure an approved DiagnosticsIssueRepository to enable reporting; download remains available.')
+                : localizedText("inline.7c1be79e9c10d496cbd4", 'Redacted pack saved locally. Review it before sharing.'), !!(pack.ReportingError || state.reportingError));
         }).catch(function () {
             if (diagnosticsCurrent(instance, state))
-                diagnosticsMessage(instance, 'Could not capture the diagnostic pack. Check the latest refresh and server storage before trying again.', true);
+                diagnosticsMessage(instance, localizedText("inline.34a4d4b6aa7db9143bbe", 'Could not capture the diagnostic pack. Check the latest refresh and server storage before trying again.'), true);
         }).finally(function () {
             if (!diagnosticsCurrent(instance, state)) return;
             state.busy = false;
@@ -600,7 +876,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         diagnosticsClearDraftLink(instance);
         state.busy = true;
         diagnosticsControls(instance);
-        diagnosticsMessage(instance, 'Validating the reviewed pack and GitHub destination...');
+        diagnosticsMessage(instance, localizedText("inline.0fd933117cacf66a5642", 'Validating the reviewed pack and GitHub destination...'));
         return diagnosticsRequest('/Draft', { Id: pack.Id, Revision: pack.Revision, Repository: pack.Repository })
             .then(function (result) {
                 if (!diagnosticsCurrent(instance, state) || state.preview !== pack ||
@@ -610,24 +886,24 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
                     result.Repository !== pack.Repository || result.Repository !== state.repository ||
                     result.Url !== pack.DraftUrl || !diagnosticsValidUrl(result.Url, result.Repository, pack)) {
                     diagnosticsResetReview(instance);
-                    diagnosticsMessage(instance, 'The pack or reporting destination changed. Select the pack and review the draft again.', true);
+                    diagnosticsMessage(instance, localizedText("inline.1128e868b34b5786c02a", 'The pack or reporting destination changed. Select the pack and review the draft again.'), true);
                     diagnosticsLoad(instance);
                     return;
                 }
                 var link = view.querySelector('.diagnosticsDraftLink');
                 link.href = result.Url;
                 link.hidden = false;
-                diagnosticsMessage(instance, 'Draft validated. If no tab opens, use the GitHub draft link below. Attach the downloaded JSON pack and submit it on GitHub; no issue has been created or pack uploaded by this page.');
+                diagnosticsMessage(instance, localizedText("inline.a05090dee1250809d255", 'Draft validated. If no tab opens, use the GitHub draft link below. Attach the downloaded JSON pack and submit it on GitHub; no issue has been created or pack uploaded by this page.'));
                 try {
                     // Opening a placeholder tab first can pause Emby and invalidate the pending validation.
                     window.open(result.Url, '_blank', 'noopener,noreferrer');
                 } catch (error) {
-                    diagnosticsMessage(instance, 'The browser could not open a new tab. Use the reviewed GitHub draft link below, then attach the downloaded JSON pack and submit the issue yourself.', true);
+                    diagnosticsMessage(instance, localizedText("inline.a3ade8ba80432df917ef", 'The browser could not open a new tab. Use the reviewed GitHub draft link below, then attach the downloaded JSON pack and submit the issue yourself.'), true);
                 }
             }).catch(function () {
                 if (diagnosticsCurrent(instance, state)) {
                     diagnosticsResetReview(instance);
-                    diagnosticsMessage(instance, 'Could not open the draft. The pack or repository may have changed; select and review it again.', true);
+                    diagnosticsMessage(instance, localizedText("inline.32297411e458f1197a6e", 'Could not open the draft. The pack or repository may have changed; select and review it again.'), true);
                 }
             }).finally(function () {
                 if (!diagnosticsCurrent(instance, state)) return;
@@ -642,8 +918,8 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         if (state.busy || (!all && !pack) || (all && !state.hasStoredPacks)) return;
         state.deleteTarget = all ? { All: true } : { Id: pack.Id, Revision: pack.Revision };
         state.deleteFocus = view.querySelector(all ? '.diagnosticsDeleteAll' : '.diagnosticsDelete');
-        view.querySelector('.diagnosticsDeleteTitle').textContent = all ? 'Delete all saved diagnostic packs?' : 'Delete saved diagnostic pack?';
-        view.querySelector('.diagnosticsDeleteConfirm').textContent = all ? 'Delete all packs' : 'Delete pack';
+        view.querySelector('.diagnosticsDeleteTitle').textContent = all ? localizedText("inline.082aaf26ad5b63fb28f2", 'Delete all saved diagnostic packs?') : localizedText("inline.306c982324aae5884dc3", 'Delete saved diagnostic pack?');
+        view.querySelector('.diagnosticsDeleteConfirm').textContent = all ? localizedText("inline.f0609ff01bf0e8f886cd", 'Delete all packs') : localizedText("inline.7dc35957c6e74ed0834c", 'Delete pack');
         view.querySelector('.diagnosticsDeleteDialog').showModal();
         view.querySelector('.diagnosticsDeleteCancel').focus();
     }
@@ -660,11 +936,11 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             if (!diagnosticsCurrent(instance, state)) return;
             diagnosticsApplyList(instance, result);
             if (!state.storageError && !state.reportingError)
-                diagnosticsMessage(instance, 'Local diagnostic pack deletion completed.');
+                diagnosticsMessage(instance, localizedText("inline.3ce76be8a1a070e21cbf", 'Local diagnostic pack deletion completed.'));
             view.querySelector('.diagnosticsCapture').focus();
         }).catch(function () {
             if (diagnosticsCurrent(instance, state))
-                diagnosticsMessage(instance, 'Could not delete the diagnostic pack. Check the saved packs before trying again.', true);
+                diagnosticsMessage(instance, localizedText("inline.fc365cffbdca6030dab5", 'Could not delete the diagnostic pack. Check the saved packs before trying again.'), true);
         }).finally(function () {
             if (!diagnosticsCurrent(instance, state)) return;
             state.busy = false;
@@ -710,7 +986,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         var element = document.createElement('button');
         element.type = 'button';
         element.setAttribute('is', 'emby-button');
-        element.textContent = text;
+        element.textContent = displayText(text);
         element.className = 'raised button-submit emby-button';
         element.addEventListener('click', action);
         return element;
@@ -745,7 +1021,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
 
     function browsingStatus(config) {
         if (configurationRequired(config))
-            return 'The TuneIn catalog refresh is unavailable until Global Settings have been reviewed and saved.';
+            return messages.browsingNotConfigured;
         return '';
     }
 
@@ -757,7 +1033,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             && status.HasRefreshBeenStarted === false && !status.StartedUtc;
         element.hidden = !visible;
         element.textContent = visible
-            ? 'Please go to the Catalog Refresh section to refresh your library\'s TuneIn catalog'
+            ? localizedText("inline.449c10b0d3d3328034aa", 'Please go to the Catalog Refresh section to refresh your library\'s TuneIn catalog')
             : '';
     }
 
@@ -774,7 +1050,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         var epoch = instance.viewEpoch;
         var section = document.createElement('details');
         var heading = document.createElement('summary');
-        heading.textContent = spec[2];
+        heading.textContent = displayText(spec[2]);
         section.appendChild(heading);
         section.className = 'tuneInSection tuneInSelectorCategory';
         heading.className = 'tuneInSectionLabel';
@@ -787,7 +1063,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         var savedColumn = document.createElement('div');
         savedColumn.className = 'tuneInSelectorSavedColumn';
         var savedHeading = document.createElement('h3');
-        savedHeading.textContent = 'Saved choices';
+        savedHeading.textContent = localizedText("inline.977eb564f4be82d9f1ad", 'Saved choices');
         savedColumn.appendChild(savedHeading);
         var savedActions = document.createElement('div');
         savedActions.className = 'tuneInSelectorSavedActions';
@@ -796,7 +1072,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             if (epoch !== instance.viewEpoch || !choicesToRemove.size ||
                 !browsingSelected(instance) || editingBlocked(instance) || deleteDialog.open) return;
             deleteDescription.textContent = formatMessage('deleteChoices',
-                { count: formattedNumber(choicesToRemove.size), category: spec[2] }, choicesToRemove.size);
+                { count: formattedNumber(choicesToRemove.size), category: displayText(spec[2]) }, choicesToRemove.size);
             deleteDialog.showModal();
         });
         deleteChoices.className += ' tuneInSelectorDeleteTrigger';
@@ -806,11 +1082,14 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         var saved = document.createElement('div');
         saved.className = 'tuneInSelectorSaved';
         savedColumn.appendChild(saved);
+        var savedStatus = document.createElement('p');
+        savedStatus.setAttribute('role', 'status');
+        savedColumn.appendChild(savedStatus);
         var deleteDialog = document.createElement('dialog');
         deleteDialog.className = 'tuneInRecoveryDialog tuneInSelectorDeleteDialog';
         var deleteTitle = document.createElement('h3');
         deleteTitle.id = 'tuneInSelectorDeleteTitle-' + spec[0];
-        deleteTitle.textContent = 'Delete selected choices?';
+        deleteTitle.textContent = localizedText("inline.9c4a6161e2a1401eb13c", 'Delete selected choices?');
         deleteDialog.setAttribute('aria-labelledby', deleteTitle.id);
         var deleteDescription = document.createElement('p');
         deleteDescription.id = 'tuneInSelectorDeleteDescription-' + spec[0];
@@ -841,6 +1120,71 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         deleteDialog.appendChild(deleteActions);
         savedColumn.appendChild(deleteDialog);
         var topicNames = new Map();
+        var savedLabels = new Map();
+        var requests = new Map();
+        var selectorLocale = currentLocale();
+        function requestChoices(parent) {
+            if (!requests.has(parent)) requests.set(parent, ApiClient.ajax({
+                type: 'GET', dataType: 'json',
+                url: ApiClient.getUrl('TuneIn/Selectors', { Category: spec[0], Parent: parent, Locale: selectorLocale })
+            }).then(function (data) {
+                if (!data || !Array.isArray(data.Items)) throw new Error('Invalid selector response.');
+                return data;
+            }).catch(function (error) {
+                requests.delete(parent);
+                throw error;
+            }));
+            return requests.get(parent);
+        }
+        function rememberLabel(item) {
+            if (item && item.Id && (item.Path || item.Name))
+                savedLabels.set(item.Id, item.Path || item.Name);
+        }
+        function hydrateSavedLabels() {
+            if (!spec[4] || /^en(?:-|$)/i.test(selectorLocale)) return;
+            var choices = (instance.config[spec[1]] || []).slice();
+            function unavailable() {
+                if (epoch === instance.viewEpoch && currentLocale() === selectorLocale)
+                    feedbackMessage(savedStatus, messages.savedLabelsUnavailable, true);
+            }
+            var sequence = Promise.resolve();
+            choices.forEach(function (choice) {
+                sequence = sequence.then(function () {
+                    if (epoch !== instance.viewEpoch || currentLocale() !== selectorLocale) return;
+                    var ancestors = Array.isArray(choice.AncestorIds) ? choice.AncestorIds.slice(1) : [];
+                    if (ancestors.length > 20) throw new Error('Saved selector ancestry exceeds the limit.');
+                    var parent = '';
+                    return ancestors.reduce(function (chain, ancestor) {
+                        return chain.then(function () {
+                            if (epoch !== instance.viewEpoch || currentLocale() !== selectorLocale) return false;
+                            return requestChoices(parent).then(function (data) {
+                                if (data.Warning) unavailable();
+                                var match = data.Items.find(function (item) { return item.Id === ancestor && item.CanExpand; });
+                                if (!match) throw new Error('Saved selector ancestry is unavailable.');
+                                parent = ancestor;
+                                return true;
+                            });
+                        }).then(function (current) {
+                            if (current === false) throw new Error('Selector view changed.');
+                        });
+                    }, Promise.resolve()).then(function () {
+                        if (epoch !== instance.viewEpoch || currentLocale() !== selectorLocale) return;
+                        return requestChoices(parent).then(function (data) {
+                            if (epoch !== instance.viewEpoch || currentLocale() !== selectorLocale) return;
+                            if (data.Warning) unavailable();
+                            var item = data.Items.find(function (entry) { return entry.Id === choice.Id; });
+                            if (!item) throw new Error('Saved selector choice is unavailable.');
+                            rememberLabel(item);
+                            renderSaved();
+                        });
+                    });
+                }).catch(function (error) {
+                    if (epoch !== instance.viewEpoch || currentLocale() !== selectorLocale) return;
+                    unavailable();
+                    console.error('Unable to translate a saved TuneIn selector choice.', error);
+                });
+            });
+        }
         var openRoot;
         function showChoices() {
             if (section.open && !picker.hidden && openRoot && !instance.saving && !instance.refreshBusy)
@@ -855,19 +1199,19 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         if (spec[3]) {
             var modeControl = document.createElement('select');
             modeControl.setAttribute('is', 'emby-select');
-            modeControl.setAttribute('aria-label', formatMessage('selectorCoverage', { category: spec[2] }));
+            modeControl.setAttribute('aria-label', formatMessage('selectorCoverage', { category: displayText(spec[2]) }));
             modeControl.className = 'tuneInSelectorMode';
             (spec[0] === 'local' ? [['selected', 'Selected only']]
                 : [['all', 'All'], ['selected', 'Selected only']]).forEach(function (choice) {
                 var option = document.createElement('option');
                 option.value = choice[0];
-                option.textContent = choice[1];
+                option.textContent = displayText(choice[1]);
                 modeControl.appendChild(option);
             });
             modeControl.value = selectorMode(instance, spec);
             var hint = document.createElement('p');
             hint.className = 'fieldDescription';
-            hint.textContent = 'Choose at least one option offered by TuneIn. If a saved choice is no longer available, review your selections before refreshing.';
+            hint.textContent = localizedText("inline.b7e2a925c74421d53333", 'Choose at least one option offered by TuneIn. If a saved choice is no longer available, review your selections before refreshing.');
             section.appendChild(modeControl);
             picker.appendChild(hint);
             modeControl.addEventListener('change', function () {
@@ -885,15 +1229,15 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             picker.hidden = modeControl.value !== 'selected';
         }
         function savedCaption(choice) {
-            return spec[4] ? choice.Path || choice.Name || choice.Id : topicNames.get(choice) || choice;
+            return spec[4] ? savedLabels.get(choice.Id) || choice.Path || choice.Name || choice.Id : topicNames.get(choice) || choice;
         }
         function updateDeleteButton() {
             var selectedCount = choicesToRemove.size;
-            deleteChoices.textContent = selectedCount ? 'Delete Selected Items' : 'Select Items for Delete';
+            deleteChoices.textContent = selectedCount ? localizedText("inline.88176c1ea4f4fd7e3581", 'Delete Selected Items') : localizedText("inline.8e0e3b18d8f42f0834ad", 'Select Items for Delete');
             deleteChoices.disabled = !selectedCount;
             deleteChoices.setAttribute('aria-label', selectedCount
-                ? formatMessage('selectorDelete', { category: spec[2] })
-                : formatMessage('selectorChooseDelete', { category: spec[2] }));
+                ? formatMessage('selectorDelete', { category: displayText(spec[2]) })
+                : formatMessage('selectorChooseDelete', { category: displayText(spec[2]) }));
         }
         function renderSaved() {
             saved.textContent = '';
@@ -904,7 +1248,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             updateDeleteButton();
             if (!choices.length) {
                 var empty = document.createElement('p');
-                empty.textContent = 'No choices saved.';
+                empty.textContent = localizedText("inline.d8cbaeae38a683b19a6b", 'No choices saved.');
                 saved.appendChild(empty);
                 $(savedColumn).trigger('create');
                 return;
@@ -926,10 +1270,10 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             });
             $(savedColumn).trigger('create');
         }
-        var requests = new Map();
         function add(item, feedback) {
             if (epoch !== instance.viewEpoch || !browsingSelected(instance) || editingBlocked(instance)) return;
             var list = instance.config[spec[1]] || [];
+            if (spec[4]) rememberLabel(item);
             if (spec[3]) {
                 if (selectorMode(instance, spec) !== 'selected') return;
                 if (spec[4]) {
@@ -937,16 +1281,16 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
                     if (existing) existing.Enabled = true;
                     else {
                         if (list.length >= 100) {
-                            feedbackMessage(feedback, 'Remove a saved choice before adding another (limit: 100).', true);
+                            feedbackMessage(feedback, localizedText("inline.2a174c8473db4281d09d", 'Remove a saved choice before adding another (limit: 100).'), true);
                             return;
                         }
-                        list.push({ Id: item.Id, Name: item.Name, Path: item.Path,
+                        list.push({ Id: item.Id, Name: item.CanonicalName || item.Name, Path: item.CanonicalPath || item.Path,
                             AncestorIds: item.AncestorIds, Enabled: true });
                     }
                     instance.config[spec[1]] = list;
                 } else if (!list.includes(item.Id)) {
                     if (list.length >= 100) {
-                        feedbackMessage(feedback, 'Remove a saved choice before adding another (limit: 100).', true);
+                        feedbackMessage(feedback, localizedText("inline.2a174c8473db4281d09d", 'Remove a saved choice before adding another (limit: 100).'), true);
                         return;
                     }
                     instance.config[spec[1]] = list.concat(item.Id);
@@ -960,10 +1304,10 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             if (existing) existing.Enabled = true;
             else {
                 if (list.length >= 100) {
-                    feedbackMessage(feedback, 'Remove a saved choice before adding another (limit: 100).', true);
+                    feedbackMessage(feedback, localizedText("inline.2a174c8473db4281d09d", 'Remove a saved choice before adding another (limit: 100).'), true);
                     return;
                 }
-                list.push({ Id: item.Id, Name: item.Name, Path: item.Path, AncestorIds: item.AncestorIds, Enabled: true });
+                list.push({ Id: item.Id, Name: item.CanonicalName || item.Name, Path: item.CanonicalPath || item.Path, AncestorIds: item.AncestorIds, Enabled: true });
                 instance.config[spec[1]] = list;
             }
             renderSaved();
@@ -980,7 +1324,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             content.className = parent ? 'tuneInSelectorBranch' : 'tuneInSelectorWindow';
             if (!parent) {
                 content.setAttribute('role', 'region');
-                content.setAttribute('aria-label', formatMessage('selectorChoices', { category: spec[2] }));
+                content.setAttribute('aria-label', formatMessage('selectorChoices', { category: displayText(spec[2]) }));
                 content.setAttribute('tabindex', '0');
             }
             details.appendChild(content);
@@ -996,36 +1340,32 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             function load() {
                 if (epoch !== instance.viewEpoch || !browsingSelected(instance) || picker.hidden || loaded) return;
                 if (pending) return pending;
-                feedbackMessage(status, 'Loading choices...');
+                feedbackMessage(status, localizedText("inline.63e1b52a88875156d070", 'Loading choices...'));
                 results.textContent = '';
                 function fetchChoices() {
-                    return ApiClient.ajax({
-                        type: 'GET', dataType: 'json',
-                        url: ApiClient.getUrl('TuneIn/Selectors', { Category: spec[0], Parent: parent })
-                    });
+                    return requestChoices(parent);
                 }
-                if (!requests.has(parent)) requests.set(parent, fetchChoices().catch(function (error) {
+                pending = fetchChoices().catch(function (error) {
                     var code = selectorStatus(error);
                     if ([0, 408, 500, 502, 503, 504].indexOf(code) === -1 ||
                         epoch !== instance.viewEpoch || !browsingSelected(instance) || picker.hidden || !details.open) throw error;
-                    feedbackMessage(status, 'Still loading choices. Trying again...');
+                    feedbackMessage(status, localizedText("inline.0a0397e789b7a84ac8bd", 'Still loading choices. Trying again...'));
                     return new Promise(function (resolve) { setTimeout(resolve, 1000); }).then(function () {
                         if (epoch !== instance.viewEpoch || !browsingSelected(instance) || picker.hidden || !details.open) throw error;
                         return fetchChoices();
                     });
                 }).then(function (data) {
-                    if (!data || !Array.isArray(data.Items)) throw new Error('Invalid selector response.');
-                    return data;
-                }));
-                pending = requests.get(parent).then(function (data) {
                     if (epoch !== instance.viewEpoch) return;
                     loaded = true;
-                    feedbackMessage(status, data.Warning || (data.Items.length ? '' : 'No further choices in this branch.'));
+                    var warning = data.Warning === 'Some TuneIn links could not be shown; this branch is incomplete.'
+                        ? messages.selectorIncomplete : data.Warning;
+                    feedbackMessage(status, warning || (data.Items.length ? '' : localizedText('selector.noFurtherChoices', 'No further choices in this branch.')));
                     data.Items.forEach(function (item) {
                         var row = document.createElement('li');
                         row.className = 'tuneInSelectorRow';
                         var name = item.Name || item.Id;
-                        if (spec[3]) topicNames.set(item.Id, name);
+                        if (!spec[4]) topicNames.set(item.Id, name);
+                        if (spec[4]) rememberLabel(item);
                         if (item.CanExpand) row.appendChild(branch(item.Id, name));
                         else {
                             var label = document.createElement('span');
@@ -1040,7 +1380,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
                         }
                         results.appendChild(row);
                     });
-                    if (spec[3]) renderSaved();
+                    renderSaved();
                     $(content).trigger('create');
                 }).catch(function (error) {
                     requests.delete(parent);
@@ -1071,7 +1411,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             };
             return details;
         }
-        var root = branch('', formatMessage('browseChoices', { category: spec[2] }));
+        var root = branch('', formatMessage('browseChoices', { category: displayText(spec[2]) }));
         root.className = 'tuneInSelectorRoot';
         picker.appendChild(root);
         columns.appendChild(picker);
@@ -1086,6 +1426,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         heading.appendChild(validation);
         instance.selectorErrors.set(spec[0], validation);
         renderSaved();
+        hydrateSavedLabels();
         return section;
     }
 
@@ -1146,8 +1487,8 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
                     : pattern.test(choice);
             });
             if (!valid) errors[spec[0]] = spec[0] === 'local'
-                ? 'Add at least one enabled saved city or region for Local Radio, or choose coordinates.'
-                : formatMessage('validChoice', { category: spec[2] });
+                ? displayText('Add at least one enabled saved city or region for Local Radio, or choose coordinates.')
+                : formatMessage('validChoice', { category: displayText(spec[2]) });
         });
         if (enabled('EnableLocalRadio')) {
             var source = instance.view.querySelector('.localSource').value;
@@ -1156,12 +1497,12 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
                 return /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(part.trim()) && isFinite(Number(part));
             }) && Math.abs(Number(parts[0])) <= 90 && Math.abs(Number(parts[1])) <= 180;
             if (source !== 'regions' && source !== 'coordinates')
-                errors.local = 'Choose coordinates or regions for Local Radio.';
+                errors.local = displayText('Choose coordinates or regions for Local Radio.');
             else if (source === 'coordinates' && !validCoordinates)
-                errors.local = 'Enter finite latitude (-90..90), longitude (-180..180), separated by a comma.';
+                errors.local = displayText('Enter finite latitude (-90..90), longitude (-180..180), separated by a comma.');
         }
         if (enabled('EnableFavorites') && !instance.view.querySelector('.txtUsername').value.trim())
-            errors.presets = 'Enter a TuneIn username for My Favorites.';
+            errors.presets = displayText('Enter a TuneIn username for My Favorites.');
         return errors;
     }
 
@@ -1182,7 +1523,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         var readyItems = [];
         function item(selector, ready, text) {
             var element = view.querySelector(selector);
-            var message = formatMessage(ready ? 'ready' : 'needed', { description: text });
+            var message = formatMessage(ready ? 'ready' : 'needed', { description: displayText(text) });
             if (element.textContent !== message) element.textContent = message;
             element.setAttribute('data-ready', String(!!ready));
             view.querySelector(selector + 'Check').checked = !!ready;
@@ -1255,10 +1596,10 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
     function showSaveHistory(instance, saved, filteringConfigured) {
         var view = instance.view;
         view.querySelector('.globalSummary').parentNode.setAttribute('data-saved', String(saved));
-        view.querySelector('.settingsSavedState').textContent = saved ? ' - Saved' : '';
+        view.querySelector('.settingsSavedState').textContent = saved ? localizedText("inline.9643f87bd7ea234d5d7a", ' - Saved') : '';
         var browsing = view.querySelector('.browsingSummary').parentNode;
         browsing.setAttribute('data-filtering-configured', String(!!filteringConfigured));
-        view.querySelector('.filteringConfiguredState').textContent = filteringConfigured ? ' - Configured' : '';
+        view.querySelector('.filteringConfiguredState').textContent = filteringConfigured ? localizedText("inline.0e947a08d200538293b7", ' - Configured') : '';
         browsing.open = !filteringConfigured;
         ['.globalSummary', '.categoriesSummary', '.stationSelectionsSummary'].forEach(function (selector) {
             view.querySelector(selector).parentNode.open = !saved;
@@ -1299,6 +1640,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         instance.view.querySelector('.maxStationCount').disabled = catalogDisabled;
         instance.view.querySelector('.traversalDepthLimit').disabled = catalogDisabled;
         instance.view.querySelector('.podcastEpisodeOrder').disabled = catalogDisabled;
+        instance.view.querySelector('.libraryLanguage').disabled = catalogDisabled;
         instance.view.querySelector('.enableCatalogIdentityDiagnostics').disabled = catalogDisabled;
         instance.view.querySelector('.captureCatalogErrorResponse').disabled = catalogDisabled;
         instance.view.querySelector('.verifyStoredLibraryAfterImport').disabled = catalogDisabled;
@@ -1321,17 +1663,17 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         var confirmed = !instance.refreshAvailable || instance.openingLock || instance.openLockFailed ? undefined : active ? true : instance.settingsLocked;
         toggle.checked = instance.lockChanging ? instance.lockRequested : confirmed === true;
         var state = instance.view.querySelector('.settingsLockState');
-        state.textContent = confirmed === true ? 'Locked' : confirmed === false ? 'Unlocked' : 'Checking';
+        state.textContent = confirmed === true ? localizedText("inline.a424e33d90931d1ed22f", 'Locked') : confirmed === false ? localizedText("inline.531c7b28abf276004c35", 'Unlocked') : localizedText("inline.0dfe1d63c9d868967e5d", 'Checking');
         state.setAttribute('data-lock-state', confirmed === true ? 'locked' : confirmed === false ? 'unlocked' : 'unknown');
         var note = instance.view.querySelector('.settingsLockStatus');
         var refreshNotice = !instance.lockError && !instance.saving && !instance.lockChanging &&
             !maintenanceInProgress(instance) && (instance.refreshBusy || instance.refreshAction);
-        var text = instance.lockError || (instance.saving ? 'Saving and locking settings...' :
-            instance.lockChanging ? 'Updating settings lock...' :
-            maintenanceInProgress(instance) ? 'Settings cannot be changed while maintenance is active.' :
-            instance.refreshBusy || instance.refreshAction ? 'Settings cannot be changed while catalog refresh is active.' :
-            !instance.refreshAvailable ? 'Settings are unavailable until refresh status is available.' :
-            typeof confirmed === 'boolean' ? '' : 'Reading settings lock...');
+        var text = instance.lockError ? messages[instance.lockError] : (instance.saving ? messages.lockSaving :
+            instance.lockChanging ? messages.lockUpdating :
+            maintenanceInProgress(instance) ? messages.lockMaintenance :
+            instance.refreshBusy || instance.refreshAction ? messages.lockRefresh :
+            !instance.refreshAvailable ? messages.lockUnavailable :
+            typeof confirmed === 'boolean' ? '' : messages.lockReading);
         var indicator = instance.view.querySelector('.settingsLockRefreshIndicator');
         if (indicator.hidden === !!refreshNotice) indicator.hidden = !refreshNotice;
         feedbackMessage(instance.view.querySelector('.settingsLockStatusText'), refreshNotice ? ' - ' + text : text);
@@ -1359,7 +1701,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         }).catch(function () {
             if (epoch !== instance.viewEpoch) return;
             instance.settingsLocked = undefined;
-            instance.lockError = 'Could not change the settings lock. Checking the server again.';
+            instance.lockError = 'lockChangeFailed';
         }).then(function () {
             instance.lockChanging = false;
             if (!instance.refreshVisible) return;
@@ -1394,8 +1736,8 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         var checking = instance.channelScheduleChecks.size > 0;
         var failed = instance.channelScheduleErrors.size > 0;
         scheduleFeedback(instance, '.scheduleCheckStatus',
-            (checking ? "Checking Emby's channel refresh schedule. " : '') +
-            (failed ? "Could not check Emby's channel refresh schedule; overlap is unknown. Check Advanced > Scheduled Tasks before saving." : ''),
+            (checking ? localizedText("inline.2ca9747cb440aadf0513", 'Checking Emby\'s channel refresh schedule. ') : '') +
+            (failed ? localizedText("inline.9e85929e747d94411d50", 'Could not check Emby\'s channel refresh schedule; overlap is unknown. Check Advanced > Scheduled Tasks before saving.') : ''),
             failed);
         editing(instance);
     }
@@ -1478,24 +1820,30 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             instance.openingLock = false;
             instance.openLockFailed = true;
             instance.settingsLocked = undefined;
-            instance.lockError = 'Could not confirm the settings lock. Reopen this page to retry.';
+            instance.lockError = 'lockConfirmFailed';
             editing(instance);
         });
         instance.openLockQueue = request;
     }
 
     var httpStatusLabels = {
-        400: 'Bad Request',
-        401: 'Unauthorized',
-        403: 'Forbidden',
-        404: 'Not Found',
-        408: 'Request Timeout',
-        429: 'Too Many Requests',
-        500: 'Internal Server Error',
-        502: 'Bad Gateway',
-        503: 'Service Unavailable',
-        504: 'Gateway Timeout'
+        400: ["inline.7c41b898c5da0cfa4aa0", 'Bad Request'],
+        401: ["inline.d089c8a9fc28e4e50223", 'Unauthorized'],
+        403: ["inline.78342a0905a72ce44da0", 'Forbidden'],
+        404: ["inline.0019dfc4b32d63c1392a", 'Not Found'],
+        408: ["inline.00eaf86be2967e16a405", 'Request Timeout'],
+        429: ["inline.3850dfdbf4489250268b", 'Too Many Requests'],
+        500: ["inline.e41656eb2ba6c6293bf6", 'Internal Server Error'],
+        502: ["inline.8bc36331ef8b0fc6c198", 'Bad Gateway'],
+        503: ["inline.f6fc3c777e463ecb2820", 'Service Unavailable'],
+        504: ["inline.d2c6262a999d448de3f6", 'Gateway Timeout']
     };
+
+    function httpStatusLabel(code) {
+        var status = httpStatusLabels[code];
+        return status ? localizedText(status[0], status[1])
+            : localizedText("inline.63f4726e08f8349a5b73", 'Unexpected response');
+    }
 
     function formatDuration(seconds) {
         if (typeof seconds !== 'number' || !isFinite(seconds) || seconds < 0) return null;
@@ -1559,7 +1907,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         instance.optionalSaving = true;
         instance.refreshGeneration = (instance.refreshGeneration || 0) + 1;
         editing(instance);
-        feedbackMessage(instance.view.querySelector('.optionalChecksMessage'), 'Saving artwork check preference...');
+        feedbackMessage(instance.view.querySelector('.optionalChecksMessage'), localizedText("inline.b78bb0e136a594c6b3ce", 'Saving artwork check preference...'));
         return ApiClient.ajax({
             type: 'POST', dataType: 'json', contentType: 'application/json',
             url: ApiClient.getUrl('TuneIn/OptionalChecks/Preference'), data: JSON.stringify({ Skip: skip })
@@ -1567,11 +1915,11 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             if (epoch !== instance.viewEpoch) return;
             instance.refreshStatus.SkipOptionalStartupChecks = result.SkipOptionalStartupChecks;
             feedbackMessage(instance.view.querySelector('.optionalChecksMessage'), skip
-                ? 'Automatic artwork checks will be skipped.' : 'Automatic artwork checks are enabled.');
+                ? localizedText("inline.88fac8a7526ed77513b9", 'Automatic artwork checks will be skipped.') : localizedText("inline.6d2fe1d2f1e8f98154dc", 'Automatic artwork checks are enabled.'));
         }, function () {
             if (epoch === instance.viewEpoch)
                 feedbackMessage(instance.view.querySelector('.optionalChecksMessage'),
-                    'Could not confirm the artwork check preference. Checking the server again.', true);
+                    localizedText("inline.eb7d257cb727010b7f26", 'Could not confirm the artwork check preference. Checking the server again.'), true);
         }).then(function () {
             instance.optionalSaving = false;
             if (epoch !== instance.viewEpoch) return;
@@ -1585,7 +1933,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         var epoch = instance.viewEpoch;
         instance.optionalChecking = true;
         instance.view.querySelector('.optionalChecksRun').disabled = true;
-        feedbackMessage(instance.view.querySelector('.optionalChecksStatus'), 'Checking artwork packs...');
+        feedbackMessage(instance.view.querySelector('.optionalChecksStatus'), localizedText("inline.aa19b8b0b0bcb2e3ebd5", 'Checking artwork packs...'));
         instance.refreshGeneration = (instance.refreshGeneration || 0) + 1;
         var generation = instance.refreshGeneration;
         var storage = checkArtworkStorage(instance);
@@ -1596,7 +1944,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         }, function () {
             if (epoch === instance.viewEpoch && generation === instance.refreshGeneration) {
                 renderArtworkPacks(instance, null);
-                feedbackMessage(instance.view.querySelector('.optionalChecksStatus'), 'Artwork checks failed; status is unavailable. Try again.', true);
+                feedbackMessage(instance.view.querySelector('.optionalChecksStatus'), localizedText("inline.9a98510cec9d5a598ed3", 'Artwork checks failed; status is unavailable. Try again.'), true);
             }
         })]).then(function () {
             instance.optionalChecking = false;
@@ -1604,17 +1952,38 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         });
     }
 
+    function artworkStorageMessage(result) {
+        if (!result) return '';
+        if (result.MessageCode === 'Writable' || (!result.MessageCode && result.Writable === true)) {
+            var configured = typeof result.ConfiguredFolder === 'string' ? result.ConfiguredFolder : null;
+            var resolved = typeof result.ResolvedFolder === 'string' ? result.ResolvedFolder : null;
+            if (configured === null || resolved === null) {
+                var match = /^Artwork storage is writable\. Configured folder: '(.*)'\. Resolved folder: '(.*)'\.$/.exec(result.Message || '');
+                if (match) { configured = match[1]; resolved = match[2]; }
+            }
+            if (configured !== null && resolved !== null)
+                return localizedText("inline.51400f467dd494272666", 'Artwork storage is writable. Configured folder: \'{configured}\'. Resolved folder: \'{resolved}\'.',
+                    { configured: configured, resolved: resolved });
+        } else if (result.MessageCode === 'PathUnavailable') {
+            return localizedText("inline.36b1a2064fa24f558c7d", 'The artwork storage path is unavailable. Check that the Emby service account can create, rename and delete files in the artwork folder and that its filesystem or container mount is writable.');
+        } else if (result.MessageCode === 'CheckFailed') {
+            return localizedText("inline.3d17f54b4c82bac2374f", 'Artwork storage check failed for \'{folder}\': {detail} Check that the Emby service account can create, rename and delete files in the artwork folder and that its filesystem or container mount is writable.',
+                { folder: result.ConfiguredFolder || '', detail: serverMessageText(result.FailureDetail || '') });
+        }
+        return result.Message || '';
+    }
+
     function renderArtworkStorage(instance, result) {
         var writable = result && result.Writable;
         var view = instance.view;
         view.querySelector('.artworkStorageHeader').textContent = writable === false
-            ? ' - Artwork pack storage unavailable' : writable === true ? '' : ' - Artwork storage status unknown';
+            ? localizedText("inline.147c4fe22a1340c7b9f4", ' - Artwork pack storage unavailable') : writable === true ? '' : localizedText("inline.2364dd7ba09f6ab4a895", ' - Artwork storage status unknown');
         feedbackMessage(view.querySelector('.artworkStorageMessage'), result && result.Message
-            ? result.Message : 'Artwork storage status is unknown. Run Checks Now to retry.', writable !== true);
+            ? artworkStorageMessage(result) : localizedText("inline.1defde4011da2fdd73be", 'Artwork storage status is unknown. Run Checks Now to retry.'), writable !== true);
         view.querySelector('.readinessArtwork').textContent = writable === true
-            ? 'Advisory: Artwork storage is writable.'
-            : writable === false ? 'Advisory: Artwork storage is unavailable; see Custom Artwork Packs for guidance.'
-            : 'Advisory: Artwork storage status is unknown; run checks to retry.';
+            ? localizedText("inline.5e39b73ff87101626fb6", 'Advisory: Artwork storage is writable.')
+            : writable === false ? localizedText("inline.babca1991f73ab588d82", 'Advisory: Artwork storage is unavailable; see Custom Artwork Packs for guidance.')
+            : localizedText("inline.dccad8995bd5a79475fa", 'Advisory: Artwork storage status is unknown; run checks to retry.');
     }
 
     function checkArtworkStorage(instance) {
@@ -1627,7 +1996,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
                     renderArtworkStorage(instance, result);
                 return result;
             }).catch(function () {
-                var result = { Writable: null, Message: 'Could not check artwork storage. Verify the server connection and administrator access, then retry.' };
+                var result = { Writable: null, Message: localizedText("inline.0bd1980c079f6ada5454", 'Could not check artwork storage. Verify the server connection and administrator access, then retry.') };
                 if (epoch === instance.viewEpoch && generation === instance.artworkStorageGeneration)
                     renderArtworkStorage(instance, result);
                 return result;
@@ -1640,11 +2009,11 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         var dates = packs.map(function (pack) { return pack && (pack.CheckedUtc || pack.checkedUtc); })
             .filter(function (value) { return value && !isNaN(Date.parse(value)); });
         var deferred = !!status && status.ArtworkChecksDeferred === true;
-        feedbackMessage(instance.view.querySelector('.optionalChecksStatus'), !status ? 'Artwork status unavailable.'
+        feedbackMessage(instance.view.querySelector('.optionalChecksStatus'), !status ? localizedText("inline.ccff10dbbf96d33ab802", 'Artwork status unavailable.')
             : dates.length ? formatMessage(deferred ? 'artworkCheckedDeferred' : 'artworkChecked',
-                { time: new Date(Math.min.apply(null, dates.map(Date.parse))).toLocaleString() })
-            : deferred ? 'Artwork checks deferred; run checks now to see pack status.'
-            : 'Artwork check time unavailable.');
+                { time: new Date(Math.min.apply(null, dates.map(Date.parse))).toLocaleString(activeLocalization ? activeLocalization.locale : undefined) })
+            : deferred ? localizedText("inline.68c5bb3b474534c15add", 'Artwork checks deferred; run checks now to see pack status.')
+            : localizedText("inline.ee4e9cdf9d75db9b11d0", 'Artwork check time unavailable.'));
         function field(pack, name) {
             return pack && (pack[name] != null ? pack[name] : pack[name.charAt(0).toUpperCase() + name.slice(1)]);
         }
@@ -1672,31 +2041,31 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             var path = field(pack, 'path');
             instance.view.querySelector('.artwork' + scope.selector + 'Name').textContent =
                 state === 'identified' && typeof name === 'string' && name.trim() ? name
-                : state === 'identified' ? 'Pack name unavailable'
-                : state === 'missing' && installed === 0 ? 'Default artwork'
-                : state === 'missing' ? 'No pack metadata'
-                : state === 'invalid' ? 'Invalid pack metadata'
-                : state === 'unsupported' ? 'Legacy or unsupported pack: install a schema 2 pack; existing files are unchanged'
-                : state === 'deferred' ? 'Check deferred'
-                : 'Status unavailable';
+                : state === 'identified' ? localizedText("inline.3a295d81966313c1dcbf", 'Pack name unavailable')
+                : state === 'missing' && installed === 0 ? localizedText("inline.4e92b715238759f91686", 'Default artwork')
+                : state === 'missing' ? localizedText("inline.42fe88523537fbcec8f8", 'No pack metadata')
+                : state === 'invalid' ? localizedText("inline.a23bc8abd6e70687723d", 'Invalid pack metadata')
+                : state === 'unsupported' ? localizedText("inline.2c4c8567e5b3d8b35f3f", 'Legacy or unsupported pack: install a schema 2 pack; existing files are unchanged')
+                : state === 'deferred' ? localizedText("inline.1b2780a5a26d5f417f7d", 'Check deferred')
+                : localizedText("inline.7eb5af92e49c32f0e220", 'Status unavailable');
             var images = [];
             if (installed !== null) images.push(formatMessage('artworkInstalled', { count: formattedNumber(installed) }));
             if (matched !== null) images.push(formatMessage('artworkMatched', { count: formattedNumber(matched) }));
             instance.view.querySelector('.artwork' + scope.selector + 'Images').textContent =
-                images.length ? images.join(', ') : 'Unavailable';
+                images.length ? images.join(', ') : localizedText("inline.ca184496974204a0bd3f", 'Unavailable');
             instance.view.querySelector('.artwork' + scope.selector + 'Path').textContent =
-                typeof path === 'string' && path.trim() ? path : 'Folder unavailable';
+                typeof path === 'string' && path.trim() ? path : localizedText("inline.72a50ac9b558862adf69", 'Folder unavailable');
             var changes = [];
             if (modified !== null) changes.push(formatMessage('artworkModified', { count: formattedNumber(modified) }));
             if (added !== null) changes.push(formatMessage('artworkAdded', { count: formattedNumber(added) }));
             instance.view.querySelector('.artwork' + scope.selector + 'Changes').textContent =
-                changes.length ? '(' + changes.join(', ') + ')' : '(change counts unavailable)';
+                changes.length ? '(' + changes.join(', ') + ')' : localizedText("inline.23b02c3848d6dad6db19", '(change counts unavailable)');
         });
     }
 
     function artworkError(error) {
         return error && error.responseJSON && error.responseJSON.ResponseStatus &&
-            error.responseJSON.ResponseStatus.Message || error && error.message || 'Check the server logs and try again.';
+            error.responseJSON.ResponseStatus.Message || error && error.message || localizedText("inline.676bb034b293f035a582", 'Check the server logs and try again.');
     }
 
     function pollArtwork(instance, epoch) {
@@ -1705,12 +2074,12 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             .then(function (status) {
                 if (!instance.artworkBusy || instance.artworkOperation || epoch !== instance.viewEpoch) return;
                 var state = status.State || status.state;
-                var labels = { uploading: 'Uploading artwork pack...', validating: 'Validating artwork pack...',
-                    scanning: 'Scanning staged artwork...', installing: 'Installing artwork pack...' };
+                var labels = { uploading: localizedText("inline.339e539730529bfe71c7", 'Uploading artwork pack...'), validating: localizedText("inline.965d16756626610b7849", 'Validating artwork pack...'),
+                    scanning: localizedText("inline.b1b9bd4df58318425639", 'Scanning staged artwork...'), installing: localizedText("inline.ab5b63d101126982713d", 'Installing artwork pack...') };
                 if (labels[state]) feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), labels[state]);
             }, function () {
                 if (instance.artworkBusy && !instance.artworkOperation && epoch === instance.viewEpoch)
-                    feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), 'Waiting for artwork status...');
+                    feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), localizedText("inline.bd75cad897cc70eef4c4", 'Waiting for artwork status...'));
             }).then(function () {
                 if (instance.artworkBusy && !instance.artworkOperation && epoch === instance.viewEpoch)
                     instance.artworkTimer = setTimeout(function () { pollArtwork(instance, epoch); }, 1500);
@@ -1722,13 +2091,13 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             url: ApiClient.getUrl('TuneIn/Artwork/Status', { Operation: operation, t: Date.now() }) }).then(function (status) {
             var state = status.State || status.state;
             var result = status.Result || status.result;
-            if (state === 'error') throw new Error(status.Message || status.message || 'Artwork validation failed.');
+            if (state === 'error') throw new Error(status.Message || status.message || localizedText("inline.5981575cbb82a5ef11c6", 'Artwork validation failed.'));
             if (state === 'awaiting confirmation' && result) return result;
             if (state !== 'uploading' && state !== 'validating' && state !== 'scanning' && state !== 'awaiting confirmation')
-                throw new Error('Artwork processing status is unavailable. Upload the pack again.');
+                throw new Error(localizedText("inline.ad7575a2029c78ad66cd", 'Artwork processing status is unavailable. Upload the pack again.'));
             if (epoch === instance.viewEpoch) {
-                var labels = { uploading: 'Uploading artwork pack...', validating: 'Validating artwork pack...',
-                    scanning: 'Scanning staged artwork...', 'awaiting confirmation': 'Finishing artwork verification...' };
+                var labels = { uploading: localizedText("inline.339e539730529bfe71c7", 'Uploading artwork pack...'), validating: localizedText("inline.965d16756626610b7849", 'Validating artwork pack...'),
+                    scanning: localizedText("inline.b1b9bd4df58318425639", 'Scanning staged artwork...'), 'awaiting confirmation': localizedText("inline.364ec16e67ed2f8906c0", 'Finishing artwork verification...') };
                 feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), labels[state]);
             }
             return new Promise(function (resolve) { setTimeout(resolve, 1500); })
@@ -1739,17 +2108,17 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
     function uploadArtwork(instance, file) {
         if (!file || instance.artworkBusy) return;
         if (editingBlocked(instance)) {
-            feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), 'Unlock settings and wait for active work before verifying artwork.', true);
+            feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), localizedText("inline.5eafb5eb78e416f34368", 'Unlock settings and wait for active work before verifying artwork.'), true);
             return;
         }
         var epoch = instance.viewEpoch;
         if (file.size > 768 * 1024 * 1024) {
-            feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), 'The ZIP exceeds the 768 MiB upload limit.', true);
+            feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), localizedText("inline.ae2d03376285b4c0cb4d", 'The ZIP exceeds the 768 MiB upload limit.'), true);
             return;
         }
         instance.artworkBusy = true;
         instance.view.querySelector('.artworkUpload').disabled = true;
-        feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), 'Uploading artwork pack...');
+        feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), localizedText("inline.339e539730529bfe71c7", 'Uploading artwork pack...'));
         pollArtwork(instance, epoch);
         // Emby's ajax helper form-encodes non-string data, including File objects.
         var request = { url: ApiClient.getUrl('TuneIn/Artwork/Upload'), headers: { 'Content-Type': 'application/zip', accept: 'application/json' } };
@@ -1777,7 +2146,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             if (result.ScanStatus !== 'Clean' && result.ScanStatus !== 'Not scanned') {
                 discardArtwork(instance).then(function () {
                     if (epoch === instance.viewEpoch)
-                        feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), 'Artwork scan status was invalid. Upload the pack again.', true);
+                        feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), localizedText("inline.f89a60fc94f19093f150", 'Artwork scan status was invalid. Upload the pack again.'), true);
                 });
                 return;
             }
@@ -1792,7 +2161,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             instance.view.querySelector('.artworkApproveUnscanned').checked = false;
             instance.view.querySelector('.artworkInstall').disabled = unscanned;
             instance.view.querySelector('.artworkConfirmDialog').showModal();
-            feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), 'Validation complete. Confirm installation.');
+            feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), localizedText("inline.632af4e2a1e5ff3714b7", 'Validation complete. Confirm installation.'));
         }).catch(function (error) {
             if (epoch === instance.viewEpoch)
                 feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), formatMessage('artworkError', { error: artworkError(error) }), true);
@@ -1804,7 +2173,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
                 instance.view.querySelector('.artworkUpload').disabled = !!editingBlocked(instance);
                 instance.view.querySelector('.artworkFile').disabled = !!editingBlocked(instance);
                 if (epoch !== instance.viewEpoch)
-                    feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), 'Artwork operation finished while the page was away. Check the pack status.');
+                    feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), localizedText("inline.37867ade072157f4789a", 'Artwork operation finished while the page was away. Check the pack status.'));
             }
         });
     }
@@ -1819,9 +2188,9 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         return ApiClient.ajax({ type: 'POST', dataType: 'json', contentType: 'application/json',
             url: ApiClient.getUrl('TuneIn/Artwork/Discard'), data: JSON.stringify({ Token: pending.Token }) })
             .then(function () {
-                if (epoch === instance.viewEpoch) feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), 'Artwork installation cancelled.');
+                if (epoch === instance.viewEpoch) feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), localizedText("inline.fa7b86afe6745dc3a509", 'Artwork installation cancelled.'));
             }, function () {
-                if (epoch === instance.viewEpoch) feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), 'Could not discard staged artwork; it will expire.', true);
+                if (epoch === instance.viewEpoch) feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), localizedText("inline.fc360b8893c2cdc8b7ed", 'Could not discard staged artwork; it will expire.'), true);
             });
     }
 
@@ -1829,7 +2198,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         var pending = instance.artworkPending;
         if (!pending || instance.artworkBusy) return;
         if (editingBlocked(instance)) {
-            instance.view.querySelector('.artworkConfirmError').textContent = 'Unlock settings and wait for active work before installing artwork.';
+            instance.view.querySelector('.artworkConfirmError').textContent = localizedText("inline.25098f5ac972e0223557", 'Unlock settings and wait for active work before installing artwork.');
             return;
         }
         var unscanned = pending.ScanStatus === 'Not scanned';
@@ -1843,14 +2212,14 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         refreshControls(instance, instance.refreshAvailable);
         var statusConfirmed = false;
         instance.view.querySelector('.artworkUpload').disabled = true;
-        feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), 'Installing artwork pack...');
+        feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), localizedText("inline.ab5b63d101126982713d", 'Installing artwork pack...'));
         return ApiClient.ajax({ type: 'POST', dataType: 'json', contentType: 'application/json',
             url: ApiClient.getUrl('TuneIn/Artwork/Install'),
             data: JSON.stringify({ Token: pending.Token, ApproveUnscanned: unscanned }) }).then(function (result) {
             if (epoch !== instance.viewEpoch) return;
             instance.artworkInstalled = result;
             feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), result.CleanupPending
-                ? 'Pack installed successfully; server cleanup is pending.' : 'Pack installed successfully.');
+                ? localizedText("inline.f3940c5ec77e858bff10", 'Pack installed successfully; server cleanup is pending.') : localizedText("inline.af67109945f4c8dbbacc", 'Pack installed successfully.'));
             return ApiClient.ajax({ type: 'GET', dataType: 'json', url: ApiClient.getUrl('TuneIn/Refresh/Status') })
                 .then(function (status) {
                     if (epoch !== instance.viewEpoch) return;
@@ -1862,11 +2231,11 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
                     instance.artworkAffected = affected.map(function (category) { return category.Category; });
                     feedbackMessage(instance.view.querySelector('.artworkRefreshText'), affected.length
                         ? formatMessage('artworkAffected', { categories: affected.map(function (category) { return categoryLabel(category.Name); }).join(', ') })
-                        : 'No enabled categories are affected.');
+                        : localizedText("inline.2c210d9ef42a4953eec3", 'No enabled categories are affected.'));
                 }, function () {
                     if (epoch !== instance.viewEpoch) return;
                     instance.artworkAffected = null;
-                    feedbackMessage(instance.view.querySelector('.artworkRefreshText'), 'Could not load affected categories. Refresh status must be available before starting.', true);
+                    feedbackMessage(instance.view.querySelector('.artworkRefreshText'), localizedText("inline.4057687bfbe0615b4e18", 'Could not load affected categories. Refresh status must be available before starting.'), true);
                 }).then(function () {
                     if (epoch === instance.viewEpoch) instance.view.querySelector('.artworkRefreshDialog').showModal();
                 });
@@ -1878,7 +2247,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             instance.artworkInstalling = false;
             if (instance.refreshVisible) {
                 if (epoch !== instance.viewEpoch)
-                    feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), 'Artwork operation finished while the page was away. Check the pack status.');
+                    feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), localizedText("inline.37867ade072157f4789a", 'Artwork operation finished while the page was away. Check the pack status.'));
                 refreshControls(instance, statusConfirmed && epoch === instance.viewEpoch);
                 if (!statusConfirmed || epoch !== instance.viewEpoch) pollStatus(instance, instance.viewEpoch);
             }
@@ -1890,7 +2259,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         var affected = instance.artworkAffected;
         instance.view.querySelector('.artworkRefreshDialog').close();
         if (!affected) {
-            feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), 'Pack installed, but refresh status is unavailable. Use Catalog Refresh when it is available.', true);
+            feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), localizedText("inline.779a6c92ea0e23fc3fb8", 'Pack installed, but refresh status is unavailable. Use Catalog Refresh when it is available.'), true);
             return;
         }
         if (!affected.length) return;
@@ -1918,7 +2287,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         function next(index) {
             if (epoch !== instance.viewEpoch) return;
             if (index >= affected.length) {
-                feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), 'Pack installed; affected category refreshes started or queued.');
+                feedbackMessage(instance.view.querySelector('.artworkUploadMessage'), localizedText("inline.2f3b7838196abcff8dfb", 'Pack installed; affected category refreshes started or queued.'));
                 if (document.activeElement === summary) reveal();
                 return;
             }
@@ -1958,7 +2327,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             var playbackWarning = instance.view.querySelector('.playbackSecurityWarning');
             var blocked = !status.PlaybackConnectionPinningAvailable;
             feedbackMessage(playbackWarning, blocked
-                ? 'TuneIn blocked playback because secure connection pinning could not be initialized. Update Emby Server or contact the TuneIn plugin maintainer.'
+                ? localizedText("inline.1b0403e6130d3020d2f2", 'TuneIn blocked playback because secure connection pinning could not be initialized. Update Emby Server or contact the TuneIn plugin maintainer.')
                 : '', blocked);
             playbackWarning.hidden = !blocked;
         }
@@ -1981,17 +2350,17 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             outcomes.length && outcomes.every(function (outcome) { return outcome === 'Completed'; })) overall = 'Completed';
         else overall = '';
         // Reaching a configured discovery limit completes per design, so it shares the success color.
-        setRefreshOutcome(instance, overall === 'Limited' ? 'Completed' : overall, overall === 'Error' ? 'error'
-            : overall === 'Limited' ? 'successful (limited by discovery settings)'
-            : overall === 'Partial' ? 'partial' : overall === 'NeedsRefresh' ? 'refresh needed'
-            : overall === 'Completed' ? 'successful'
-            : 'not all categories confirmed successful', instance.refreshBusy);
+        setRefreshOutcome(instance, overall === 'Limited' ? 'Completed' : overall, overall === 'Error' ? localizedText("inline.ca00fccfb408989eddc4", 'error')
+            : overall === 'Limited' ? localizedText("inline.727dc1d9515203a321c5", 'successful (limited by discovery settings)')
+            : overall === 'Partial' ? localizedText("inline.9834a14ab9bcaa0f6a8d", 'partial') : overall === 'NeedsRefresh' ? localizedText("inline.9052ebfdf716f129dd7f", 'refresh needed')
+            : overall === 'Completed' ? localizedText("inline.2430e09ec2ec28450fe5", 'successful')
+            : localizedText("inline.055c375d05f7ffe3dfc1", 'not all categories confirmed successful'), instance.refreshBusy);
         instance.view.querySelector('.refreshIndicator').hidden = !instance.refreshBusy;
         renderCleanup(instance, status.Cleanup);
         instance.maintenanceBusy = status.MaintenanceBusy === true;
         if (lockStatusCurrent !== false && !instance.lockChanging && !instance.saving && !instance.openingLock && !instance.openLockFailed) {
             instance.settingsLocked = typeof status.SettingsLocked === 'boolean' ? status.SettingsLocked : undefined;
-            instance.lockError = typeof instance.settingsLocked === 'boolean' ? '' : 'Could not read the settings lock. Retrying automatically.';
+            instance.lockError = typeof instance.settingsLocked === 'boolean' ? '' : 'lockReadFailed';
         }
         var previousStatus = instance.refreshStatus;
         instance.refreshStatus = status;
@@ -2002,7 +2371,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             talk: 'Talk', sports: 'Sports', podcast: 'Podcasts', presets: 'My Favorites' })[status.Category]);
         var elapsed = formatDuration(elapsedSeconds(status));
         var progressAge = formatDuration(progressAgeSeconds(status));
-        var pages = typeof status.CatalogPagesCached === 'number' ? status.CatalogPagesCached.toLocaleString() : null;
+        var pages = typeof status.CatalogPagesCached === 'number' ? formattedNumber(status.CatalogPagesCached) : null;
         var summary = [];
         var heading = status.State && status.State !== 'NeverRun' ? [statusLabel(status.State)] : [];
         if (status.Busy && status.Phase) heading.push(statusLabel(status.Phase));
@@ -2020,7 +2389,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         if (status.Busy && summary.length) summaryDetails.setAttribute('tabindex', '0');
         else summaryDetails.removeAttribute('tabindex');
 
-        var description = status.State === 'NeverRun' ? 'No Control Panel refresh has run.' :
+        var description = status.State === 'NeverRun' ? localizedText("inline.d7ac61bc85dba7788671", 'No Control Panel refresh has run.') :
             [statusLabel(status.State), status.Phase !== status.State ? statusLabel(status.Phase) : null, category].filter(Boolean).join(' - ');
         if (status.ActiveRequest && status.ActiveRequest !== status.Category)
             description += formatMessage('requested', { category: refreshName(status, status.ActiveRequest) });
@@ -2043,7 +2412,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         instance.view.querySelector('.refreshElapsed').textContent = elapsed || '-';
         instance.view.querySelector('.refreshWork').textContent = work;
         instance.view.querySelector('.refreshLastProgress').textContent = progressAge
-            ? formatMessage('ago', { duration: progressAge }) : status.LastProgressUtc ? 'Finished' : '-';
+            ? formatMessage('ago', { duration: progressAge }) : status.LastProgressUtc ? localizedText("inline.7804f7a79a9eee323b6e", 'Finished') : '-';
 
         var contents = status.ImportProgress;
         var contentsText = instance.view.querySelector('.refreshImportContents');
@@ -2088,14 +2457,14 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         if (status.Resumed) {
             var checkpoint = status.DiscoveryCheckpointUtc ? new Date(status.DiscoveryCheckpointUtc) : null;
             diagnostics.push(checkpoint && !isNaN(checkpoint.getTime())
-                ? formatMessage('resumedCheckpoint', { time: checkpoint.toLocaleTimeString() }) : messages.resumed);
+                ? formatMessage('resumedCheckpoint', { time: checkpoint.toLocaleTimeString(activeLocalization ? activeLocalization.locale : undefined) }) : messages.resumed);
         }
         if (status.CategoriesSkipped) diagnostics.push(formatMessage('categoriesSkipped', { count: formattedNumber(status.CategoriesSkipped) }, status.CategoriesSkipped));
         if (status.SkippedBrowseLinks) {
             description += formatMessage('skippedLinks', { count: formattedNumber(status.SkippedBrowseLinks) }, status.SkippedBrowseLinks);
             if (status.State === 'Partial' && status.PartialImportAllowed === false
                 && status.Phase === 'Discovery incomplete; existing library left unchanged')
-                description += '. To apply valid results, enable "Import Valid Results when catalog entries are skipped" in Settings, save, then refresh again';
+                description += localizedText("inline.9f07d4547f94d93c3336", '. To apply valid results, enable "Import Valid Results when catalog entries are skipped" in Settings, save, then refresh again');
             diagnostics.push(formatMessage('skippedLinkDiagnostics', { count: formattedNumber(status.SkippedBrowseLinks) })
                 + (status.SkippedBrowseLinkDetails ? ' (' + status.SkippedBrowseLinkDetails + ')' : ''));
         }
@@ -2104,15 +2473,14 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         diagnosticText.hidden = !diagnostics.length;
         instance.view.querySelector('#tuneInReportHint').hidden = !hasRefreshReport(status) || status.Busy;
         if (status.LastHttpStatus === 429 && status.State === 'Completed')
-            description += '. TuneIn temporarily limited request speed (HTTP 429 Too Many Requests); '
-                + 'the plugin waited, retried and finished normally';
+            description += localizedText("inline.ca13f71a6f7c8d92bc8d", '. TuneIn temporarily limited request speed (HTTP 429 Too Many Requests); the plugin waited, retried and finished normally');
         else if (status.LastHttpStatus) {
-            var label = httpStatusLabels[status.LastHttpStatus] || 'Unexpected response';
+            var label = httpStatusLabel(status.LastHttpStatus);
             description += formatMessage('httpResult', { code: status.LastHttpStatus, reason: label });
         }
         else if (status.ErrorCode) description += '. ' + status.ErrorCode;
         if (status.ImportMayHavePartiallyApplied && status.Phase !== 'Importing')
-            description += '. An interrupted import may have changed Emby metadata.';
+            description += localizedText("inline.30a0297564bf59820396", '. An interrupted import may have changed Emby metadata.');
         var storedLibrarySummary = !status.Busy ? (status.Categories || []).map(function (item) {
             var label = storedLibraryLabel(item.StoredLibraryVerification);
             return label ? categoryLabel(item.Name) + ': ' + label : null;
@@ -2124,15 +2492,15 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             status.ErrorCode, status.ImportMayHavePartiallyApplied, urgentActivity, storedLibrarySummary]);
         if (instance.refreshAnnouncementKey !== announcementKey) {
             instance.refreshAnnouncementKey = announcementKey;
-            var announcement = status.State === 'NeverRun' ? 'No Control Panel refresh has run.' :
+            var announcement = status.State === 'NeverRun' ? localizedText("inline.d7ac61bc85dba7788671", 'No Control Panel refresh has run.') :
                 [statusLabel(status.State), status.Phase !== status.State ? statusLabel(status.Phase) : null, category].filter(Boolean).join(' - ');
             if (urgentActivity) announcement += '. ' + activityLabel(urgentActivity);
             if (status.LastHttpStatus) announcement += formatMessage('httpResult', {
-                code: status.LastHttpStatus, reason: httpStatusLabels[status.LastHttpStatus] || 'Unexpected response'
+                code: status.LastHttpStatus, reason: httpStatusLabel(status.LastHttpStatus)
             });
             else if (status.ErrorCode) announcement += '. ' + status.ErrorCode;
             if (status.ImportMayHavePartiallyApplied && status.Phase !== 'Importing')
-                announcement += '. An interrupted import may have changed Emby metadata.';
+                announcement += localizedText("inline.30a0297564bf59820396", '. An interrupted import may have changed Emby metadata.');
             if (storedLibrarySummary) announcement += '. ' + storedLibrarySummary;
             instance.view.querySelector('.refreshAnnouncement').textContent = announcement;
         }
@@ -2162,11 +2530,11 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
                 (right < 0 ? refreshCategoryOrder.length : right);
         });
         var note = '';
-        if (!categories.length) note = 'No categories are enabled in the saved browsing settings.';
+        if (!categories.length) note = localizedText("inline.7e870920b4564a58f0ad", 'No categories are enabled in the saved browsing settings.');
         else if (status.ChannelRegistered === false)
-            note = 'TuneIn channel not registered yet. Restart Emby and check that the plugin is installed.';
+            note = localizedText("inline.e755d5c278534c249bd8", 'TuneIn channel not registered yet. Restart Emby and check that the plugin is installed.');
         else if (categories.length > 1 && status.HasCompleteBaseline === false)
-            note = 'Run Refresh all enabled categories to complete the initial baseline before refreshing a single category.';
+            note = localizedText("inline.6530b23ae5ab2b0f848b", 'Run Refresh all enabled categories to complete the initial baseline before refreshing a single category.');
         else if (status.DirtyCategory && !status.Busy) {
             var dirty = categories.find(function (category) { return category.Category === status.DirtyCategory; });
             if (!status.DirtyImportWasScoped) note = messages.resultUnscoped;
@@ -2210,7 +2578,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
                     .forEach(function (metric) {
                         var group = document.createElement('div');
                         var label = document.createElement('dt');
-                        label.textContent = metric[1];
+                        label.textContent = displayText(metric[1]);
                         var value = document.createElement('dd');
                         group.appendChild(label);
                         group.appendChild(value);
@@ -2224,7 +2592,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
                     ['24', 'Daily'], ['168', 'Weekly'], ['720', 'Every 30 days']].forEach(function (choice) {
                     var option = document.createElement('option');
                     option.value = choice[0];
-                    option.textContent = choice[1];
+                    option.textContent = displayText(choice[1]);
                     schedule.appendChild(option);
                 });
                 schedule.value = String(instance.refreshSchedules.get(item.Category) || 0);
@@ -2261,10 +2629,10 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             row.row.setAttribute('data-outcome', categoryStatusOutcome(status, item, state));
             row.row.setAttribute('data-refreshing', String(!!active));
             row.indicator.hidden = !active;
-            var indicatorText = active ? 'Refreshing' : '';
+            var indicatorText = active ? displayText('Refreshing') : '';
             if (row.indicator.textContent !== indicatorText) row.indicator.textContent = indicatorText;
             var text = formatMessage('categoryStatus', { category: categoryLabel(item.Name), state: statusLabel(state) });
-            if (item.LimitReason && /^Limited\b/.test(state)) text += ' - ' + item.LimitReason;
+            if (item.LimitReason && /^Limited\b/.test(state)) text += ' - ' + limitReasonLabel(item.LimitReason, item.Limits);
             var observed = storedLibraryLabel(item.StoredLibraryVerification);
             if (observed) text += ' - ' + observed;
             if (!status.Busy && status.DirtyCategory && (!status.DirtyImportWasScoped || item.Category === status.DirtyCategory))
@@ -2274,13 +2642,15 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
                 text = formatMessage('categoryNoLanguageStations', { status: text });
             var caption = rows.get(item.Category).caption;
             if (caption.textContent !== text) caption.textContent = text;
-            var lastRefreshText = 'Last Refresh Date: ' + (item.LastRefreshUtc ? localDate(item.LastRefreshUtc) : 'Not recorded');
+            var lastRefreshText = localizationText('lastRefreshDate', 'Last Refresh Date: {date}', {
+                date: item.LastRefreshUtc ? localDate(item.LastRefreshUtc) : displayText('Not recorded')
+            });
             var lastRefresh = rows.get(item.Category).lastRefresh;
             if (lastRefresh.textContent !== lastRefreshText) lastRefresh.textContent = lastRefreshText;
             var values = rows.get(item.Category).counts;
             function count(value) {
                 return typeof value === 'number' && Number.isInteger(value) && value >= 0
-                    ? value.toLocaleString() : 'Not checked';
+                    ? formattedNumber(value) : displayText('Not checked');
             }
             var available = count(metrics.AvailableStations);
             values.available.textContent = metrics.AvailablePartial && typeof metrics.AvailableStations === 'number'
@@ -2288,22 +2658,23 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             var knownInventory = typeof metrics.EmbyStations === 'number'
                 && Number.isInteger(metrics.EmbyStations) && metrics.EmbyStations >= 0;
             feedbackMessage(values.emby, metrics.EmbyCountError
-                ? (knownInventory ? formatMessage('countLastKnown', { count: count(metrics.EmbyStations) }) : 'Unavailable')
+                ? (knownInventory ? formatMessage('countLastKnown', { count: count(metrics.EmbyStations) }) : localizedText("inline.ca184496974204a0bd3f", 'Unavailable'))
                 : count(metrics.EmbyStations), !!metrics.EmbyCountError);
             values.missing.textContent = metrics.AvailablePartial || metrics.EmbyCountError
-                ? 'Unavailable' : count(metrics.NotInLatestDiscovery);
-            values.missing.setAttribute('title', 'Emby stations absent from the latest complete comparable discovery. Unavailable for partial discoveries or failed inventory checks.');
+                ? localizedText("inline.ca184496974204a0bd3f", 'Unavailable') : count(metrics.NotInLatestDiscovery);
+            values.missing.setAttribute('title', localizedText("inline.9fd164933da23c4bb317", 'Emby stations absent from the latest complete comparable discovery. Unavailable for partial discoveries or failed inventory checks.'));
             values.available.setAttribute('title', metrics.AvailableCheckedUtc
                 ? formatMessage(metrics.AvailablePartial ? 'discoveryCheckedPartial' : 'discoveryChecked',
                     { time: localDate(metrics.AvailableCheckedUtc) })
-                : 'Run a category refresh to count stations within the saved filters.');
+                : localizedText("inline.7de022220c7d42337ccd", 'Run a category refresh to count stations within the saved filters.'));
             var inventoryTime = metrics.EmbyCheckedUtc
                 ? localDate(metrics.EmbyCheckedUtc) : null;
+            var inventoryError = serverMessageText(metrics.EmbyCountError);
             values.emby.setAttribute('title', metrics.EmbyCountError
-                ? (knownInventory && inventoryTime ? formatMessage('inventoryErrorWithTime', { time: inventoryTime, error: metrics.EmbyCountError })
-                    : metrics.EmbyCountError)
+                ? (knownInventory && inventoryTime ? formatMessage('inventoryErrorWithTime', { time: inventoryTime, error: inventoryError })
+                    : inventoryError)
                 : inventoryTime ? formatMessage('inventoryChecked', { time: inventoryTime })
-                : 'Run a category refresh to check Emby inventory.');
+                : localizedText("inline.8de7c1ae585ab1b5571b", 'Run a category refresh to check Emby inventory.'));
         });
     }
 
@@ -2319,7 +2690,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         instance.backupRequest = request;
         if (start) {
             instance.backupStarting = true;
-            feedbackMessage(instance.view.querySelector('.backupStatus'), 'Requesting Emby Server Backup...');
+            feedbackMessage(instance.view.querySelector('.backupStatus'), localizedText("inline.d759d30d97256b76e05a", 'Requesting Emby Server Backup...'));
             refreshControls(instance, instance.refreshAvailable);
         }
         return ApiClient.ajax({
@@ -2329,13 +2700,13 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             if (epoch !== instance.viewEpoch || instance.backupRequest !== request) return;
             instance.backupState = status.State;
             var backupMessages = {
-                Ready: 'No backup result is recorded. Run Backup Emby or verify a successful backup before cleanup.',
-                Unavailable: 'Emby Server Backup is unavailable. Configure Backup & Restore with Emby Premiere, or verify another backup before cleanup.',
-                Running: 'Backup requested. Wait for Emby to report a successful result before cleanup.',
-                Busy: 'Emby Server Backup is already active. Wait for it to finish before cleanup.',
-                Completed: 'Emby reported that its latest backup completed successfully.',
-                Failed: 'The latest Emby backup did not complete successfully. Check Scheduled Tasks before cleanup.',
-                Unconfirmed: 'Emby has not confirmed a new backup result. Check Scheduled Tasks before cleanup.'
+                Ready: localizedText("inline.0ab146e224dc5afdac4d", 'No backup result is recorded. Run Backup Emby or verify a successful backup before cleanup.'),
+                Unavailable: localizedText("inline.8c9c68379217cd5d66ba", 'Emby Server Backup is unavailable. Configure Backup & Restore with Emby Premiere, or verify another backup before cleanup.'),
+                Running: localizedText("inline.66d40a2b46eaccdfd71a", 'Backup requested. Wait for Emby to report a successful result before cleanup.'),
+                Busy: localizedText("inline.faffc7b46a5af4673108", 'Emby Server Backup is already active. Wait for it to finish before cleanup.'),
+                Completed: localizedText("inline.060243ca7218d9a4a2c7", 'Emby reported that its latest backup completed successfully.'),
+                Failed: localizedText("inline.c8c531a4d71a03772382", 'The latest Emby backup did not complete successfully. Check Scheduled Tasks before cleanup.'),
+                Unconfirmed: localizedText("inline.8146cb547d0939c9e8b7", 'Emby has not confirmed a new backup result. Check Scheduled Tasks before cleanup.')
             };
             var message = Object.prototype.hasOwnProperty.call(backupMessages, status.State) ? backupMessages[status.State] : null;
             var target = instance.view.querySelector('.backupStatus');
@@ -2345,7 +2716,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         }).catch(function () {
             if (epoch !== instance.viewEpoch || instance.backupRequest !== request) return;
             feedbackMessage(instance.view.querySelector('.backupStatus'),
-                'Could not verify the Emby backup status. Check Scheduled Tasks before cleanup.', true);
+                localizedText("inline.f3a5f33e0072ac07254d", 'Could not verify the Emby backup status. Check Scheduled Tasks before cleanup.'), true);
             // A failed start response does not prove that the server did not start the backup.
             if (start) instance.backupState = 'Running';
         }).finally(function () {
@@ -2366,7 +2737,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         if (cleanup && cleanup.State !== 'Idle') {
             text = formatMessage('cleanupRemoved', { removed: formattedNumber(cleanup.Removed), total: formattedNumber(cleanup.Total) }, cleanup.Total);
             if (cleanup.Failed) text += ' ' + formatMessage('cleanupFailed', { count: formattedNumber(cleanup.Failed) }, cleanup.Failed);
-            if (cleanup.Message) text += ' ' + cleanup.Message;
+            if (cleanup.Message) text += ' ' + serverMessageText(cleanup.Message);
         }
         feedbackMessage(target, text, !!cleanup && (cleanup.State === 'Failed' || cleanup.State === 'Error' || !!cleanup.Failed));
     }
@@ -2401,7 +2772,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         var status = view.querySelector('.cleanupStationSearchStatus');
         var results = view.querySelector('.cleanupStationResults');
         instance.stationSearching = true;
-        feedbackMessage(status, 'Searching TuneIn station entries...');
+        feedbackMessage(status, localizedText("inline.bf10e5586b8962e24c9e", 'Searching TuneIn station entries...'));
         refreshControls(instance, instance.refreshAvailable);
         return ApiClient.ajax({
             type: 'GET', dataType: 'json', url: ApiClient.getUrl('TuneIn/Cleanup/Stations', { Name: name })
@@ -2444,7 +2815,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             $(results).trigger('create');
         }).catch(function () {
             if (epoch === instance.viewEpoch && generation === instance.stationSearchGeneration)
-                feedbackMessage(status, 'Could not search TuneIn station entries. Try again.', true);
+                feedbackMessage(status, localizedText("inline.b95e020e859590bd6c85", 'Could not search TuneIn station entries. Try again.'), true);
         }).finally(function () {
             if (epoch !== instance.viewEpoch || generation !== instance.stationSearchGeneration) return;
             instance.stationSearching = false;
@@ -2464,7 +2835,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         instance.refreshGeneration = (instance.refreshGeneration || 0) + 1;
         var error = view.querySelector('.cleanupError');
         error.textContent = '';
-        feedbackMessage(view.querySelector('.cleanupStatus'), start ? 'Starting cleanup...' : 'Checking channel entries...');
+        feedbackMessage(view.querySelector('.cleanupStatus'), start ? localizedText("inline.abe929402a4a659613c4", 'Starting cleanup...') : localizedText("inline.f3e2eb6cb604e04c184f", 'Checking channel entries...'));
         refreshControls(instance, instance.refreshAvailable);
         return ApiClient.ajax({
             type: 'POST', dataType: 'json',
@@ -2484,7 +2855,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             }
             if (!summary.parentNode.open) return;
             if (!result.Token) {
-                error.textContent = result.Message || 'Nothing to clean up.';
+                error.textContent = serverMessageText(result.Message) || localizedText("inline.5c7c303de1200d7de894", 'Nothing to clean up.');
                 return;
             }
             instance.cleanupPreview = result;
@@ -2501,14 +2872,14 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
                     folders: formattedNumber(result.Folders), stations: formattedNumber(result.Stations), scope: categoryLabel(result.Scope)
                 });
             }
-            view.querySelector('.cleanupPreviewText').textContent = previewText + (result.Message ? ' ' + result.Message : '');
-            view.querySelector('.cleanupConfirm').textContent = result.StationReference ? 'Confirm delete station' : 'Remove generated entries';
+            view.querySelector('.cleanupPreviewText').textContent = previewText + (result.Message ? ' ' + serverMessageText(result.Message) : '');
+            view.querySelector('.cleanupConfirm').textContent = result.StationReference ? localizedText("inline.e0fdbd770fcd8fcae1fe", 'Confirm delete station') : localizedText("inline.3c79af6ab91daeaf876c", 'Remove generated entries');
             feedbackMessage(view.querySelector('.cleanupStatus'), '');
             view.querySelector('.cleanupConfirmation').hidden = false;
         }).catch(function () {
             if (epoch === instance.viewEpoch) error.textContent = start
-                ? 'Could not confirm cleanup started. Check its status, then preview again if needed.'
-                : 'Could not preview cleanup. Wait for any refresh or settings changes to finish, then try again.';
+                ? localizedText("inline.d482d912ac70c453ef27", 'Could not confirm cleanup started. Check its status, then preview again if needed.')
+                : localizedText("inline.9882879dcce62540656b", 'Could not preview cleanup. Wait for any refresh or settings changes to finish, then try again.');
         }).finally(function () {
             instance.cleanupAction = false;
             if (epoch === instance.viewEpoch) {
@@ -2536,7 +2907,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         }).catch(function () {
             if (epoch === instance.viewEpoch)
                 view.querySelector('.cleanupError').textContent =
-                    'Could not confirm cleanup stopped. Check its status and try again.';
+                    localizedText("inline.024d88b5cf99b5a8449f", 'Could not confirm cleanup stopped. Check its status and try again.');
         }).finally(function () {
             instance.cleanupAction = false;
             if (epoch === instance.viewEpoch) refreshControls(instance, instance.refreshAvailable);
@@ -2651,12 +3022,12 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             if (result.Comparison) preview.textContent += '\n\n--- Direct comparison ---\n' + formatResponseDiagnostic(result.Comparison);
             instance.refreshComparisonAvailable = result.ComparisonAvailable === true;
             preview.hidden = false;
-            feedbackMessage(instance.view.querySelector('.refreshResponseMessage'), 'Review carefully before sharing.');
+            feedbackMessage(instance.view.querySelector('.refreshResponseMessage'), localizedText("inline.9cd93fa15059075d58f1", 'Review carefully before sharing.'));
             clearTimeout(instance.refreshResponseTimer);
             instance.refreshResponseTimer = setTimeout(function () { clearResponsePreview(instance); }, expires - Date.now());
         }).catch(function () {
             if (epoch === instance.viewEpoch && instance.refreshVisible)
-                feedbackMessage(instance.view.querySelector('.refreshResponseMessage'), 'No recent response is available, or capture is disabled.', true);
+                feedbackMessage(instance.view.querySelector('.refreshResponseMessage'), localizedText("inline.11112760ab8c3c8911d5", 'No recent response is available, or capture is disabled.'), true);
         }).then(function () {
             if (instance.refreshResponseAction === action) {
                 instance.refreshResponseAction = null;
@@ -2673,7 +3044,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         instance.refreshComparisonAttempted = true;
         instance.refreshComparisonAvailable = false;
         instance.refreshResponseAction = action;
-        feedbackMessage(instance.view.querySelector('.refreshResponseMessage'), 'Sending one direct comparison request...');
+        feedbackMessage(instance.view.querySelector('.refreshResponseMessage'), localizedText("inline.9c7fc71db6f149a72c28", 'Sending one direct comparison request...'));
         refreshControls(instance, instance.refreshAvailable);
         return ApiClient.ajax({
             type: 'POST', dataType: 'json', url: ApiClient.getUrl('TuneIn/Refresh/ResponseDiagnostics/Compare')
@@ -2686,12 +3057,12 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             var preview = instance.view.querySelector('.refreshResponsePreview');
             if (preview.hidden) return;
             preview.textContent += '\n\n--- Direct comparison ---\n' + formatResponseDiagnostic(result);
-            feedbackMessage(instance.view.querySelector('.refreshResponseMessage'), 'Review carefully before sharing. The two requests may differ.');
+            feedbackMessage(instance.view.querySelector('.refreshResponseMessage'), localizedText("inline.28dfa5b955278e53a0cc", 'Review carefully before sharing. The two requests may differ.'));
             clearTimeout(instance.refreshResponseTimer);
             instance.refreshResponseTimer = setTimeout(function () { clearResponsePreview(instance); }, expires - Date.now());
         }).catch(function () {
             if (epoch === instance.viewEpoch && instance.refreshVisible)
-                feedbackMessage(instance.view.querySelector('.refreshResponseMessage'), 'Comparison failed or the response expired; reproduce the failure to try again.', true);
+                feedbackMessage(instance.view.querySelector('.refreshResponseMessage'), localizedText("inline.a90e02d911aa3d96e0a5", 'Comparison failed or the response expired; reproduce the failure to try again.'), true);
         }).then(function () {
             if (instance.refreshResponseAction === action) {
                 instance.refreshResponseAction = null;
@@ -2709,7 +3080,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         var finishedUtc = instance.refreshStatus.FinishedUtc;
         var requestToken = {};
         instance.refreshLogAction = requestToken;
-        feedbackMessage(instance.view.querySelector('.refreshLogMessage'), 'Retrieving the latest refresh diagnostic report...');
+        feedbackMessage(instance.view.querySelector('.refreshLogMessage'), localizedText("inline.e53ad196d2f28b19ce19", 'Retrieving the latest refresh diagnostic report...'));
         refreshControls(instance, instance.refreshAvailable);
         return ApiClient.ajax({
             type: 'GET', dataType: 'json', url: ApiClient.getUrl('TuneIn/Refresh/Log')
@@ -2721,14 +3092,14 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             report.textContent = result.Text || '';
             report.hidden = false;
             feedbackMessage(instance.view.querySelector('.refreshLogMessage'), result.Truncated
-                ? 'Refresh report retrieved; some details were omitted or truncated.'
-                : 'Refresh report retrieved.');
+                ? localizedText("inline.08d44e211553d4393e3f", 'Refresh report retrieved; some details were omitted or truncated.')
+                : localizedText("inline.35a9d475a75cf97bdbd2", 'Refresh report retrieved.'));
         }).catch(function () {
             if (epoch === instance.viewEpoch && generation === (instance.refreshGeneration || 0)
                 && hasRefreshReport(instance.refreshStatus) && !instance.refreshStatus.Busy
                 && instance.refreshStatus.FinishedUtc === finishedUtc)
                 feedbackMessage(instance.view.querySelector('.refreshLogMessage'),
-                    'Could not retrieve the latest refresh report. Check refresh status and try again.', true);
+                    localizedText("inline.64180d986a0cf20c6e46", 'Could not retrieve the latest refresh report. Check refresh status and try again.'), true);
         }).then(function () {
             if (instance.refreshLogAction === requestToken) {
                 instance.refreshLogAction = false;
@@ -2763,22 +3134,22 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
                 instance.settingsLocked = undefined;
                 renderOptionalChecks(instance, null);
                 renderReadiness(instance);
-                setRefreshOutcome(instance, '', 'status unavailable');
+                setRefreshOutcome(instance, '', localizedText("inline.180119be630b89597195", 'status unavailable'));
                 instance.view.querySelector('.refreshIndicator').hidden = true;
                 instance.refreshCategoryRows.forEach(function (row) {
                     row.row.setAttribute('data-refreshing', 'false');
                     row.indicator.hidden = true;
                     row.indicator.textContent = '';
                 });
-                feedbackMessage(instance.view.querySelector('.refreshStatus'), 'Could not read refresh status. Retrying automatically.', true);
+                feedbackMessage(instance.view.querySelector('.refreshStatus'), localizedText("inline.0e8938d75e1369bca353", 'Could not read refresh status. Retrying automatically.'), true);
                 if (instance.refreshAnnouncementKey !== 'status-unavailable') {
                     instance.refreshAnnouncementKey = 'status-unavailable';
-                    instance.view.querySelector('.refreshAnnouncement').textContent = 'Could not read refresh status. Retrying automatically.';
+                    instance.view.querySelector('.refreshAnnouncement').textContent = localizedText("inline.0e8938d75e1369bca353", 'Could not read refresh status. Retrying automatically.');
                 }
                 instance.view.querySelector('.refreshCategoryNote').textContent = '';
                 renderArtworkPacks(instance, null);
                 if (!instance.openLockFailed)
-                    instance.lockError = 'Could not read the settings lock. Retrying automatically.';
+                    instance.lockError = 'lockReadFailed';
                 refreshControls(instance, false);
             }
         }).then(function () {
@@ -2792,7 +3163,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
 
     function refreshName(status, key) {
         var category = (status.Categories || []).find(function (item) { return item.Category === key; });
-        return category ? categoryLabel(category.Name) : key === 'all' ? 'All enabled categories' : key;
+        return category ? categoryLabel(category.Name) : key === 'all' ? localizedText("inline.b64a83d75d2d3378858a", 'All enabled categories') : key;
     }
 
     function showRecoveryChoice(instance, status, category) {
@@ -2802,7 +3173,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         instance.refreshRecovery = { category: category, id: status.RecoveryId };
         instance.view.querySelector('.refreshRecoveryText').textContent =
             formatMessage('recoveryChoice', { previous: previous, requested: requested }) +
-            (status.DirtyCategory ? ' Emby still needs a complete catalog import to repair the interruption.' : '');
+            (status.DirtyCategory ? localizedText("inline.2ec3e763fcdc6951f29b", ' Emby still needs a complete catalog import to repair the interruption.') : '');
         if (!dialog.open) dialog.showModal();
     }
 
@@ -2856,61 +3227,61 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         if (editingBlocked(instance) || instance.channelScheduleChecks.size || instance.channelSchedulePending ||
             instance.diagnostics && instance.diagnostics.repositorySaving) return false;
         scheduleFeedback(instance, '.scheduleSaveStatus',
-            'Settings were not saved. Check the validation messages above.', true);
+            localizedText("inline.56779d04b4bdec992b19", 'Settings were not saved. Check the validation messages above.'), true);
         clearSettingError(instance);
         // The server keeps its persisted reporting destination on full saves; only Save repository changes it.
         var config = Object.assign({}, instance.config);
         var coordinates = instance.view.querySelector('.txtLatLon').value.trim();
         var requestInterval = String(instance.view.querySelector('.apiRequestIntervalSeconds').value || '').trim();
         if (!/^[0-9]+$/.test(requestInterval) || Number(requestInterval) < 1 || Number(requestInterval) > 30) {
-            settingError(instance, '.apiRequestIntervalSeconds', 'Use a whole number from 1 to 30 for the API request interval.');
+            settingError(instance, '.apiRequestIntervalSeconds', localizedText("inline.8a8bdcb3459c89a33771", 'Use a whole number from 1 to 30 for the API request interval.'));
             return false;
         }
         var maximumSimultaneousCatalogRequests = String(instance.view.querySelector('.maximumSimultaneousCatalogRequests').value || '').trim();
         if (!/^[0-9]+$/.test(maximumSimultaneousCatalogRequests) || Number(maximumSimultaneousCatalogRequests) < 1 || Number(maximumSimultaneousCatalogRequests) > 4) {
-            settingError(instance, '.maximumSimultaneousCatalogRequests', 'Use a whole number from 1 to 4 for maximum simultaneous catalog requests.');
+            settingError(instance, '.maximumSimultaneousCatalogRequests', localizedText("inline.aeb8b4986ab29629f0d4", 'Use a whole number from 1 to 4 for maximum simultaneous catalog requests.'));
             return false;
         }
         var discoveryDeadline = String(instance.view.querySelector('.discoveryDeadlineHours').value || '').trim();
         var maximumRateLimitWait = String(instance.view.querySelector('.maximumRateLimitWaitMinutes').value || '').trim();
         if (!/^[0-9]+$/.test(maximumRateLimitWait) || Number(maximumRateLimitWait) < 5 || Number(maximumRateLimitWait) > 60) {
-            settingError(instance, '.maximumRateLimitWaitMinutes', 'Use a whole number from 5 to 60 for the maximum rate-limit wait per refresh.');
+            settingError(instance, '.maximumRateLimitWaitMinutes', localizedText("inline.765eccc62fddf0d6f609", 'Use a whole number from 5 to 60 for the maximum rate-limit wait per refresh.'));
             return false;
         }
         var rateLimitRetries = String(instance.view.querySelector('.maximumConsecutiveRateLimitRetries').value).trim();
         if (!/^[0-9]+$/.test(rateLimitRetries) || Number(rateLimitRetries) > 10) {
-            settingError(instance, '.maximumConsecutiveRateLimitRetries', 'Use a whole number from 0 to 10 for consecutive HTTP 429 retries.');
+            settingError(instance, '.maximumConsecutiveRateLimitRetries', localizedText("inline.86143f24e90b03ea9306", 'Use a whole number from 0 to 10 for consecutive HTTP 429 retries.'));
             return false;
         }
         var forbiddenRetries = String(instance.view.querySelector('.maximumForbiddenRetries').value).trim();
         if (!/^[0-9]+$/.test(forbiddenRetries) || Number(forbiddenRetries) < 1 || Number(forbiddenRetries) > 20) {
-            settingError(instance, '.maximumForbiddenRetries', 'Use a whole number from 1 to 20 for HTTP 403 retries per refresh.');
+            settingError(instance, '.maximumForbiddenRetries', localizedText("inline.5d5aaebdcbb43c94edbf", 'Use a whole number from 1 to 20 for HTTP 403 retries per refresh.'));
             return false;
         }
         if (!/^[0-9]+$/.test(discoveryDeadline) || Number(discoveryDeadline) < 2 || Number(discoveryDeadline) > 48) {
-            settingError(instance, '.discoveryDeadlineHours', 'Use a whole number from 2 to 48 for the discovery deadline.');
+            settingError(instance, '.discoveryDeadlineHours', localizedText("inline.da6ad864a1d315a597ad", 'Use a whole number from 2 to 48 for the discovery deadline.'));
             return false;
         }
         var importDeadline = String(instance.view.querySelector('.importDeadlineHours').value || '').trim();
         if (!/^[0-9]+$/.test(importDeadline) || Number(importDeadline) < 1 || Number(importDeadline) > 100) {
-            settingError(instance, '.importDeadlineHours', 'Use a whole number from 1 to 100 for the import deadline.');
+            settingError(instance, '.importDeadlineHours', localizedText("inline.f00f3bc5bbef3c9a5640", 'Use a whole number from 1 to 100 for the import deadline.'));
             return false;
         }
         var maxStationCount = String(instance.view.querySelector('.maxStationCount').value || '').trim();
         if (maxStationCount !== '' && (!/^[0-9]+$/.test(maxStationCount) || Number(maxStationCount) < 5 || Number(maxStationCount) > 10000)) {
-            settingError(instance, '.maxStationCount', 'Use unlimited (blank) or a whole number from 5 to 10000 for Max Station Count.');
+            settingError(instance, '.maxStationCount', localizedText("inline.f5addaf26c93ccf2d5d1", 'Use unlimited (blank) or a whole number from 5 to 10000 for Max Station Count.'));
             return false;
         }
         var traversalDepth = String(instance.view.querySelector('.traversalDepthLimit').value || '').trim();
         if (!/^[0-9]+$/.test(traversalDepth) || Number(traversalDepth) < 3 || Number(traversalDepth) > 50) {
-            settingError(instance, '.traversalDepthLimit', 'Use a whole number from 3 to 50 for the traversal depth limit.');
+            settingError(instance, '.traversalDepthLimit', localizedText("inline.f22ce928e9e88a2054a1", 'Use a whole number from 3 to 50 for the traversal depth limit.'));
             return false;
         }
         var observationEnabled = instance.view.querySelector('.verifyStoredLibraryAfterImport').checked;
         var observationWait = String(instance.view.querySelector('.storedLibraryObservationSeconds').value || '').trim();
         var validObservationWait = /^[0-9]+$/.test(observationWait) && Number(observationWait) >= 5 && Number(observationWait) <= 600;
         if (observationEnabled && !validObservationWait) {
-            settingError(instance, '.storedLibraryObservationSeconds', 'Use a whole number from 5 to 600 for the stored-library observation wait.');
+            settingError(instance, '.storedLibraryObservationSeconds', localizedText("inline.ce092bfaf1e1ff67372c", 'Use a whole number from 5 to 600 for the stored-library observation wait.'));
             return false;
         }
         for (var i = 0; i < progressiveSettings.length; i++) {
@@ -2940,14 +3311,14 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         });
         if (browsing && localEnabled && source !== 'coordinates' && (source !== 'regions' ||
             !hasSavedRegion)) {
-            message(instance, 'Choose valid coordinates or at least one enabled saved city or region for Local Radio.');
+            message(instance, localizedText("inline.36f58c6033530456e3e4", 'Choose valid coordinates or at least one enabled saved city or region for Local Radio.'));
             return false;
         }
         var parts = coordinates.split(',');
         if (browsing && useCoordinates && (parts.length !== 2 || parts.some(function (part) {
             return !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(part.trim()) || !isFinite(Number(part));
         }) || Math.abs(Number(parts[0])) > 90 || Math.abs(Number(parts[1])) > 180)) {
-            message(instance, 'Enter finite latitude (-90..90), longitude (-180..180), separated by a comma.');
+            message(instance, localizedText("inline.366754060a8035755ee0", 'Enter finite latitude (-90..90), longitude (-180..180), separated by a comma.'));
             return false;
         }
         config.SchemaVersion = 1;
@@ -2965,6 +3336,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         config.MaxStationCount = maxStationCount === '' ? null : Number(maxStationCount);
         config.TraversalDepthLimit = Number(traversalDepth);
         config.PodcastEpisodeOrder = instance.view.querySelector('.podcastEpisodeOrder').value;
+        config.LibraryLanguage = instance.view.querySelector('.libraryLanguage').value;
         config.EnableCatalogIdentityDiagnostics = instance.view.querySelector('.enableCatalogIdentityDiagnostics').checked;
         config.CaptureCatalogErrorResponse = instance.view.querySelector('.captureCatalogErrorResponse').checked;
         config.VerifyStoredLibraryAfterImport = observationEnabled;
@@ -2988,9 +3360,11 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         });
         var filteringChanged = JSON.stringify(filteringSnapshot(config)) !==
             JSON.stringify(filteringSnapshot(instance.savedFilteringConfig || {}));
+        var libraryLanguageChanged = (config.LibraryLanguage || 'en') !==
+            ((instance.config && instance.config.LibraryLanguage) || 'en');
         instance.saving = true;
         instance.lockError = '';
-        scheduleFeedback(instance, '.scheduleSaveStatus', 'Saving all settings...');
+        scheduleFeedback(instance, '.scheduleSaveStatus', localizedText("inline.70805d7892b373e72519", 'Saving all settings...'));
         refreshControls(instance, instance.refreshAvailable);
         loading.show();
         var requiresRiskToken = config.EnableDiscoveryProgressiveImport &&
@@ -3023,14 +3397,20 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
                 instance.savedFilteringConfig = JSON.parse(JSON.stringify(config));
                 renderScheduleChanges(instance);
                 scheduleFeedback(instance, '.scheduleSaveStatus',
-                    'Settings saved and locked. Saving did not start a refresh.');
+                    localizedText("inline.06469a364b52ab8828f2", 'Settings saved and locked. Saving did not start a refresh.'));
                 if (filteringChanged) {
                     instance.refreshDefaultPending = false;
                     instance.refreshSection.open = true;
                 }
+                if (libraryLanguageChanged) {
+                    var languageNotice = instance.view.querySelector('.libraryLanguageRefreshNotice');
+                    languageNotice.textContent = localizedText('library.refreshAfterLanguageChange',
+                        'Shared library language saved. Use Catalog Refresh to refresh all enabled categories or refresh each category individually. Saving did not start a refresh.');
+                    languageNotice.hidden = false;
+                }
                 if (filteringChanged && instance.selectionDeletionPending) {
                     var deletionNotice = instance.view.querySelector('.stationDeletionNotice');
-                    deletionNotice.textContent = 'Saved station selections are scheduled for deletion. Start Catalog Refresh to update the Emby library with these changes.';
+                    deletionNotice.textContent = localizedText("inline.851f0d06cd253297c399", 'Saved station selections are scheduled for deletion. Start Catalog Refresh to update the Emby library with these changes.');
                     deletionNotice.hidden = false;
                 }
                 instance.selectionDeletionPending = false;
@@ -3044,9 +3424,9 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         }, function (error) {
             if (epoch !== instance.viewEpoch) return;
             console.error('Unable to save TuneIn configuration.', error);
-            message(instance, 'Configuration was not saved. Check the settings lock, validation, connectivity and administrator access, then retry.');
+            message(instance, localizedText("inline.90c6fbd85b17118d0554", 'Configuration was not saved. Check the settings lock, validation, connectivity and administrator access, then retry.'));
             scheduleFeedback(instance, '.scheduleSaveStatus',
-                'Settings were not saved. Check the settings lock, validation, connectivity and administrator access, then retry.', true);
+                localizedText("inline.5306d43b3d05c3c9798b", 'Settings were not saved. Check the settings lock, validation, connectivity and administrator access, then retry.'), true);
         }).finally(function () {
             instance.saving = false;
             if (!instance.refreshVisible) return;
@@ -3189,7 +3569,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
                 var needsPartialImport = !view.querySelector('.allowPartialCatalogImport').checked;
                 view.querySelector('.discoveryRiskPartialRequirement').hidden = !needsPartialImport;
                 view.querySelector('.discoveryRiskConfirm').textContent =
-                    needsPartialImport ? 'Accept and enable both' : 'Accept and continue';
+                    needsPartialImport ? localizedText("inline.6e6b90ebdf0adf869e8b", 'Accept and enable both') : localizedText("inline.ea9ac3e0bdc363860861", 'Accept and continue');
                 view.querySelector('.discoveryRiskDialog').setAttribute('aria-describedby', needsPartialImport
                     ? 'discoveryRiskDescription discoveryRiskPartialRequirement' : 'discoveryRiskDescription');
                 view.querySelector('.discoveryRiskDialog').showModal();
@@ -3230,7 +3610,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             if (!instance.refreshSection.open && dialog.open) dialog.close();
             if (!instance.refreshSection.open || !instance.refreshVisible) return;
             instance.refreshGeneration = (instance.refreshGeneration || 0) + 1;
-            feedbackMessage(view.querySelector('.refreshStatus'), 'Reading refresh status...');
+            feedbackMessage(view.querySelector('.refreshStatus'), localizedText("inline.8b677d754bdff65c9c49", 'Reading refresh status...'));
             view.querySelector('.refreshCategoryNote').textContent = '';
             refreshControls(instance, false);
             pollStatus(instance, instance.viewEpoch);
@@ -3238,7 +3618,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         view.querySelector('form').addEventListener('submit', onSubmit.bind(this));
         view.querySelector('form').addEventListener('invalid', function (event) {
             scheduleFeedback(instance, '.scheduleSaveStatus',
-                'Settings were not saved. Check the validation messages above.', true);
+                localizedText("inline.56779d04b4bdec992b19", 'Settings were not saved. Check the validation messages above.'), true);
             for (var parent = event.target.parentElement; parent && parent !== view; parent = parent.parentElement) {
                 if (parent.tagName === 'DETAILS') parent.open = true;
             }
@@ -3263,7 +3643,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             this.value = '';
             if (!file || instance.artworkBusy || instance.artworkPreflight) return;
             if (editingBlocked(instance)) {
-                feedbackMessage(view.querySelector('.artworkUploadMessage'), 'Unlock settings and wait for active work before verifying artwork.', true);
+                feedbackMessage(view.querySelector('.artworkUploadMessage'), localizedText("inline.5eafb5eb78e416f34368", 'Unlock settings and wait for active work before verifying artwork.'), true);
                 return;
             }
             instance.artworkSelectedFile = file;
@@ -3276,7 +3656,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             view.querySelector('.artworkVerifyDialog').close();
             if (editingBlocked(instance)) {
                 instance.artworkSelectedFile = null;
-                feedbackMessage(view.querySelector('.artworkUploadMessage'), 'Unlock settings and wait for active work before verifying artwork.', true);
+                feedbackMessage(view.querySelector('.artworkUploadMessage'), localizedText("inline.5eafb5eb78e416f34368", 'Unlock settings and wait for active work before verifying artwork.'), true);
                 return;
             }
             var epoch = instance.viewEpoch;
@@ -3326,7 +3706,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         view.querySelector('.artworkRefreshNow').addEventListener('click', function () { return refreshArtwork(instance); });
         view.querySelector('.artworkRefreshLater').addEventListener('click', function () {
             view.querySelector('.artworkRefreshDialog').close();
-            feedbackMessage(view.querySelector('.artworkUploadMessage'), 'Pack installed. No refresh was started.');
+            feedbackMessage(view.querySelector('.artworkUploadMessage'), localizedText("inline.9eb789c3c607c8209372", 'Pack installed. No refresh was started.'));
         });
         view.querySelector('.refreshStart').addEventListener('click', function () { return doRefresh(instance, 'Start'); });
         view.querySelector('.refreshCancel').addEventListener('click', function () { return doRefresh(instance, 'Cancel'); });
@@ -3353,9 +3733,9 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
                 link.href = url;
                 link.download = pack.FileName;
                 link.click();
-                diagnosticsMessage(instance, 'Downloaded the exact redacted preview. Nothing was uploaded.');
+                diagnosticsMessage(instance, localizedText("inline.eb34035ea1257660bc77", 'Downloaded the exact redacted preview. Nothing was uploaded.'));
             } catch (error) {
-                diagnosticsMessage(instance, 'Could not download the diagnostic pack. Try again.', true);
+                diagnosticsMessage(instance, localizedText("inline.8267776afe799834e0cc", 'Could not download the diagnostic pack. Try again.'), true);
             } finally {
                 if (url) URL.revokeObjectURL(url);
             }
@@ -3482,19 +3862,19 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         if (!state || state.busy) return;
         state.busy = true;
         state.current = null;
-        feedbackMessage(instance.view.querySelector('.tuneInLibraryNameStatus'), 'Reading library name...');
+        feedbackMessage(instance.view.querySelector('.tuneInLibraryNameStatus'), localizedText("inline.7feaaf453fa5548723a9", 'Reading library name...'));
         editing(instance);
         return ApiClient.ajax({ type: 'GET', dataType: 'json', url: ApiClient.getUrl('TuneIn/Library/Name') })
             .then(function (result) {
                 if (!libraryNameCurrent(instance, state)) return;
-                if (!result || typeof result.Name !== 'string') throw new Error('Invalid library name response');
+                if (!result || typeof result.Name !== 'string') throw new Error(localizedText("inline.b91bf5f03625eed07143", 'Invalid library name response'));
                 state.current = result.Name;
                 instance.view.querySelector('.tuneInLibraryName').value = result.Name;
                 feedbackMessage(instance.view.querySelector('.tuneInLibraryNameStatus'), '');
             }).catch(function (error) {
                 if (!libraryNameCurrent(instance, state)) return;
                 feedbackMessage(instance.view.querySelector('.tuneInLibraryNameStatus'),
-                    'Could not load the TuneIn library name: ' + artworkError(error), true);
+                    localizedText("inline.a7b4a66e7508ecabf1ed", 'Could not load the TuneIn library name: {error}', { error: artworkError(error) }), true);
             }).finally(function () {
                 if (!libraryNameCurrent(instance, state)) return;
                 state.busy = false;
@@ -3508,26 +3888,26 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         var name = instance.view.querySelector('.tuneInLibraryName').value.trim();
         if (!reset && (!name || name.length > 100 || /[\u0000-\u001f\u007f-\u009f]/.test(name))) {
             feedbackMessage(instance.view.querySelector('.tuneInLibraryNameStatus'),
-                'Use a name of 1 to 100 characters without control characters.', true);
+                localizedText("inline.8561889a0c8999d90c85", 'Use a name of 1 to 100 characters without control characters.'), true);
             return;
         }
         state.busy = true;
         editing(instance);
-        feedbackMessage(instance.view.querySelector('.tuneInLibraryNameStatus'), 'Saving library name...');
+        feedbackMessage(instance.view.querySelector('.tuneInLibraryNameStatus'), localizedText("inline.96fc86a2357fb7195ec8", 'Saving library name...'));
         return ApiClient.ajax({ type: 'POST', dataType: 'json', contentType: 'application/json',
             url: ApiClient.getUrl('TuneIn/Library/Name'),
             data: JSON.stringify({ ExpectedName: state.current, Name: name, Reset: reset }) })
             .then(function (result) {
                 if (!libraryNameCurrent(instance, state)) return;
-                if (!result || typeof result.Name !== 'string') throw new Error('Invalid library name response');
+                if (!result || typeof result.Name !== 'string') throw new Error(localizedText("inline.b91bf5f03625eed07143", 'Invalid library name response'));
                 state.current = result.Name;
                 instance.view.querySelector('.tuneInLibraryName').value = result.Name;
-                feedbackMessage(instance.view.querySelector('.tuneInLibraryNameStatus'), 'Library name saved.');
+                feedbackMessage(instance.view.querySelector('.tuneInLibraryNameStatus'), localizedText("inline.81db846a237308b3176e", 'Library name saved.'));
             }).catch(function (error) {
                 if (!libraryNameCurrent(instance, state)) return;
                 state.current = null;
                 feedbackMessage(instance.view.querySelector('.tuneInLibraryNameStatus'),
-                    'Could not confirm the change: ' + artworkError(error) + ' Reload the library name before trying again.', true);
+                    localizedText("inline.22d65100b3b6ecbd0822", 'Could not confirm the change: {error} Reload the library name before trying again.', { error: artworkError(error) }), true);
             }).finally(function () {
                 if (!libraryNameCurrent(instance, state)) return;
                 state.busy = false;
@@ -3543,8 +3923,8 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             String(!!reduced || !!instance.heroMotionPaused));
         toggle.checked = !reduced && !instance.heroMotionPaused;
         toggle.disabled = !!reduced;
-        status.textContent = reduced ? 'Animation paused by your device\'s reduced-motion setting.'
-            : instance.heroMotionStorageError ? 'Browser storage unavailable; this choice will not be saved.' : '';
+        status.textContent = reduced ? localizedText("inline.59f2e927cad2eb4abab8", 'Animation paused by your device\'s reduced-motion setting.')
+            : instance.heroMotionStorageError ? localizedText("inline.57a3ca62181b860acf97", 'Browser storage unavailable; this choice will not be saved.') : '';
     }
 
     function stopHeroMotion(instance) {
@@ -3577,7 +3957,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
 
     Object.assign(View.prototype, BaseView.prototype);
 
-    View.prototype.onResume = function () {
+    function resumeView() {
         BaseView.prototype.onResume.apply(this, arguments);
         var instance = this;
         var epoch = instance.viewEpoch = (instance.viewEpoch || 0) + 1;
@@ -3597,7 +3977,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         instance.view.querySelector('.diagnosticsPackWarning').hidden = true;
         instance.view.querySelector('.diagnosticsPublic').checked = false;
         instance.view.querySelector('.diagnosticsPacks').value = '';
-        instance.view.querySelector('.diagnosticsRepository').textContent = 'Unavailable';
+        instance.view.querySelector('.diagnosticsRepository').textContent = localizedText("inline.ca184496974204a0bd3f", 'Unavailable');
         diagnosticsClearPreview(instance);
         diagnosticsMessage(instance, '');
         diagnosticsLoad(instance);
@@ -3609,10 +3989,10 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         instance.refreshDefaultPending = true;
         instance.refreshSection.open = false;
         instance.selectionDeletionPending = false;
-        setRefreshOutcome(instance, '', 'status unavailable');
+        setRefreshOutcome(instance, '', localizedText("inline.180119be630b89597195", 'status unavailable'));
         clearCleanupPreview(instance);
         instance.view.querySelector('.cleanupError').textContent = '';
-        feedbackMessage(instance.view.querySelector('.refreshStatus'), 'Reading refresh status...');
+        feedbackMessage(instance.view.querySelector('.refreshStatus'), localizedText("inline.8b677d754bdff65c9c49", 'Reading refresh status...'));
         instance.view.querySelector('.refreshError').textContent = '';
         instance.view.querySelector('.catalogRefreshPrompt').hidden = true;
         instance.view.querySelector('.catalogRefreshPrompt').textContent = '';
@@ -3636,6 +4016,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
         renderOptionalChecks(instance, null);
         instance.view.querySelector('.tuneInReadiness').hidden = true;
         instance.view.querySelector('.settingsChangeNotice').hidden = true;
+        instance.view.querySelector('.libraryLanguageRefreshNotice').hidden = true;
         instance.setupControlsReady = false;
         instance.selectorErrors.clear();
         instance.settingsLocked = undefined;
@@ -3682,6 +4063,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             view.querySelector('.traversalDepthLimit').value =
                 config.TraversalDepthLimit == null ? 10 : config.TraversalDepthLimit;
             view.querySelector('.podcastEpisodeOrder').value = config.PodcastEpisodeOrder || 'Latest';
+            view.querySelector('.libraryLanguage').value = config.LibraryLanguage || 'en';
             view.querySelector('.enableCatalogIdentityDiagnostics').checked = config.EnableCatalogIdentityDiagnostics === true;
             view.querySelector('.captureCatalogErrorResponse').checked = config.CaptureCatalogErrorResponse === true;
             view.querySelector('.verifyStoredLibraryAfterImport').checked = config.VerifyStoredLibraryAfterImport === true;
@@ -3718,7 +4100,7 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             list.textContent = '';
             categories.forEach(function (spec) {
                 var row = document.createElement('div');
-                var control = checkbox(spec[1], !!config[spec[0]], function () { setupChanged(instance); });
+                var control = checkbox(categoryLabel(spec[1]), !!config[spec[0]], function () { setupChanged(instance); });
                 control.input.setAttribute('data-category', spec[0]);
                 row.appendChild(control.label);
                 list.appendChild(row);
@@ -3732,22 +4114,33 @@ define(['baseView', 'loading', 'jQuery', 'emby-input', 'emby-button', 'emby-chec
             renderReadiness(instance);
             $(view).trigger('create');
             message(instance, browsingStatus(config) + (ambiguous && config.EnableLocalRadio ?
-                ' Local Radio is disabled until you choose one source and save.' : ''), configurationRequired(config), false);
+                localizedText("inline.5dfd9d54d0b92e9890be", ' Local Radio is disabled until you choose one source and save.') : ''), configurationRequired(config), false);
         }).catch(function (error) {
             if (epoch !== instance.viewEpoch) return;
             instance.config = null;
             console.error('Unable to load TuneIn configuration.', error);
-            Dashboard.alert('Unable to load TuneIn configuration.');
-            message(instance, 'Unable to load plugin configuration. Check administrator access and reopen this page.');
+            Dashboard.alert(localizedText("inline.9fc479278cac7b279e97", 'Unable to load TuneIn configuration.'));
+            message(instance, localizedText("inline.a90dd60803f188baa799", 'Unable to load plugin configuration. Check administrator access and reopen this page.'));
         }).then(function () {
             if (epoch !== instance.viewEpoch) return;
             instance.loadingConfig = false;
             refreshControls(instance, instance.refreshAvailable);
             loading.hide();
         });
+    }
+
+    View.prototype.onResume = function () {
+        var instance = this;
+        var args = arguments;
+        var generation = instance.localizationGeneration = (instance.localizationGeneration || 0) + 1;
+        if (!localization) return resumeView.apply(instance, args);
+        return loadLocalization(instance, generation).then(function (ready) {
+            if (ready) return resumeView.apply(instance, args);
+        });
     };
 
     View.prototype.onPause = function () {
+        this.localizationGeneration = (this.localizationGeneration || 0) + 1;
         stopHeroMotion(this);
         this.viewEpoch = (this.viewEpoch || 0) + 1;
         this.refreshAnnouncementKey = null;

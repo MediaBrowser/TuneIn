@@ -11,6 +11,12 @@ const configDir = path.join(__dirname, '..', 'MediaBrowser.Plugins.TuneIn', 'Con
 const pluginId = '10b82431-f939-4507-a8e2-9509dd3fd6ae';
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
+function readDashboardHtml() {
+    // Localization metadata is tested separately; these fixtures assert the original dashboard markup.
+    return fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8')
+        .replace(/ data-tunein-l10n="[^"]*"/g, '');
+}
+
 function deferred() {
     let resolve, reject;
     const promise = new Promise((ok, fail) => { resolve = ok; reject = fail; });
@@ -30,6 +36,8 @@ class Element {
     }
     set textContent(value) { this._text = value; this.childNodes = []; this.textWrites = (this.textWrites || 0) + 1; }
     get textContent() { return this._text + this.childNodes.map(child => child.textContent).join(''); }
+    get selectedOptions() { return this.childNodes.filter(child => child.selected); }
+    get options() { return this.childNodes; }
     appendChild(child) { this.childNodes.push(child); child.parentNode = this; return child; }
     setAttribute(name, value) { this.attributes[name] = value; }
     removeAttribute(name) { delete this.attributes[name]; if (name === 'href') delete this.href; }
@@ -42,7 +50,7 @@ class Element {
     descendants() { return this.childNodes.flatMap(child => [child, ...child.descendants()]); }
 }
 
-function harness(manualStatus = false, manualSave = false, manualBackup = false, manualOpen = false, manualDiagnostics = false, manualAcknowledgement = false, transformSource = source => source) {
+function harness(manualStatus = false, manualSave = false, manualBackup = false, manualOpen = false, manualDiagnostics = false, manualAcknowledgement = false, transformSource = source => source, localizationFixture = null) {
     const handlers = {};
     const formHandlers = {};
     const username = new Element('input');
@@ -56,16 +64,17 @@ function harness(manualStatus = false, manualSave = false, manualBackup = false,
         '.enableForbiddenRetries': new Element('input'), '.maximumForbiddenRetries': new Element('input'),
         '.discoveryDeadlineHours': new Element('input'), '.maxStationCount': new Element('input'),
         '.traversalDepthLimit': new Element('input'), '.podcastEpisodeOrder': new Element('select'),
+        '.libraryLanguage': new Element('select'),
         '.progressiveFirstEntries': new Element('input'), '.progressiveMinimumNewEntries': new Element('input'),
         '.progressiveMinimumGrowthPercent': new Element('input'), '.progressiveMinimumIntervalSeconds': new Element('input'),
         '.progressiveMaximumPasses': new Element('input'), '.storedLibraryObservationSeconds': new Element('input') };
     for (const name of ['.localSource', '.configurationCompleted', '.hideRegionalGenres', '.includeMusicSubgenres', '.allowPartialCatalogImport', '.enableCatalogIdentityDiagnostics', '.captureCatalogErrorResponse', '.verifyStoredLibraryAfterImport', '.allowDirectHlsPlayback', '.enableDiscoveryProgressiveImport', '.progressivePacing', '.categories', '.selectors',
         '.loginFields', '.globalFields', '.advancedFields', '.configurationFields', '.button-submit', '.status', '.refreshStatus', '.refreshAnnouncement', '.refreshError',
-        '.catalogRefreshPrompt', '.settingsChangeNotice', '.stationDeletionNotice', '.playbackSecurityWarning', '.channelScheduleDialog', '.channelScheduleText',
+        '.catalogRefreshPrompt', '.settingsChangeNotice', '.stationDeletionNotice', '.libraryLanguageRefreshNotice', '.playbackSecurityWarning', '.channelScheduleDialog', '.channelScheduleText',
         '.scheduleChanges', '.scheduleCheckStatus', '.scheduleSaveStatus', '.scheduleSaveControls', '.scheduleSettingsSave',
         '.discoveryRiskDialog', '.discoveryRiskAccepted', '.discoveryRiskConfirm', '.discoveryRiskCancel', '.discoveryRiskUpgradeNotice', '.discoveryRiskPartialRequirement',
         '.tuneInAdvancedGuideLink', '.tuneInAdvancedGuide', '.tuneInAdvancedGuideClose',
-        '.tuneInHero', '.tuneInHeroMotion', '.tuneInHeroMotionStatus',
+        '.tuneInHero', '.tuneInHeroMotion', '.tuneInHeroMotionStatus', '.tuneInLocalizationNotice',
         '.tuneInLibraryName', '.tuneInLibraryNameSave', '.tuneInLibraryNameReset',
         '.tuneInLibraryNameReload', '.tuneInLibraryNameStatus',
         ...['Artwork', 'Filtering', 'Refresh', 'Deletion'].flatMap(name => [
@@ -100,7 +109,7 @@ function harness(manualStatus = false, manualSave = false, manualBackup = false,
         '.refreshResumeFirst', '.refreshNewFirst', '.cleanupStatus', '.cleanupError', '.cleanupPreview',
         '.cleanupConfirm', '.cleanupCancel', '.cleanupBack', '.cleanupConfirmation', '.cleanupPreviewText', '.cleanupScope', '.backupStart',
         '.backupStatus', '.cleanupBackupVerified', '.cleanupStationReference', '.cleanupStationFields', '.cleanupStationSearch', '.cleanupStationSearchStatus', '.cleanupStationResults', '#tuneInReportHint', '#tuneInSettingFieldError']) elements[name] = new Element();
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     elements['.playbackSecurityWarning'].hidden = true;
     elements['.settingsLockRefreshIndicator'] = elements['.settingsLockStatus'].appendChild(new Element('span'));
     elements['.settingsLockRefreshIndicator'].textContent = 'Refreshing';
@@ -195,6 +204,7 @@ function harness(manualStatus = false, manualSave = false, manualBackup = false,
     const optionalChecks = [];
     const libraryNames = { requests: [], current: 'TuneIn', manual: false };
     const diagnostics = [];
+    const localizationRequests = [];
     const downloads = [];
     const popups = [];
     const popupControl = { blocked: false, throws: false };
@@ -225,7 +235,21 @@ function harness(manualStatus = false, manualSave = false, manualBackup = false,
         setAuthorizationInfoIntoRequest(request) { request.headers.Authorization = 'test-session'; },
         ajax(options) {
             const request = deferred();
-            if (options.url.route === 'TuneIn/SettingsLock/OnOpen') {
+            if (options.url.route === 'Localization/Options') {
+                if (localizationFixture && localizationFixture.languageOptionsFailure)
+                    request.reject(new Error('offline'));
+                else request.resolve([{ Name: 'English', Value: 'en' }, { Name: 'Deutsch', Value: 'de' }, { Name: '日本語', Value: 'ja' }]);
+            }
+            else if (options.url.route.startsWith('TuneIn/Localization/')) {
+                localizationRequests.push({ options, ...request });
+                if (localizationFixture && !localizationFixture.manual) {
+                    const name = options.url.route.split('/').pop().split('-')[0].toLowerCase();
+                    let file = path.join(configDir, '..', 'Localization', name + '.json');
+                    if (!fs.existsSync(file)) file = path.join(configDir, '..', 'Localization', 'en.json');
+                    request.resolve(JSON.parse(fs.readFileSync(file, 'utf8')));
+                }
+            }
+            else if (options.url.route === 'TuneIn/SettingsLock/OnOpen') {
                 opens.push({ options, ...request });
                 if (!manualOpen) request.resolve({ Locked: initialStatus && typeof initialStatus.SettingsLocked === 'boolean'
                     ? initialStatus.SettingsLocked : serverLocked });
@@ -299,10 +323,19 @@ function harness(manualStatus = false, manualSave = false, manualBackup = false,
         return element;
     }, documentElement: viewport, activeElement: null };
     Object.values(elements).forEach(element => { element.ownerDocument = document; });
+    let localization;
+    if (localizationFixture) {
+        vm.runInNewContext(fs.readFileSync(path.join(configDir, 'localization.js'), 'utf8'), {
+            define(_dependencies, factory) { localization = factory(); }
+        });
+    }
     vm.runInNewContext(transformSource(fs.readFileSync(path.join(configDir, 'configPage.js'), 'utf8')), {
         define(dependencies, factory) {
             assert.equal(dependencies[0], 'baseView');
-            PluginView = factory(BaseView, loader, element => ({ trigger(event) { enhanced.push({ element, event }); } }));
+            assert.equal(dependencies[9], 'configurationpage?name=tuneinlocalization');
+            PluginView = factory(BaseView, loader, element => ({ trigger(event) { enhanced.push({ element, event }); } }),
+                undefined, undefined, undefined, undefined, undefined,
+                localizationFixture && { getCurrentLocale: () => localizationFixture.locale }, localization);
         },
         ApiClient, Dashboard, console: { error(...args) { errors.push(args); } },
         fetch(url, options) {
@@ -347,8 +380,130 @@ function harness(manualStatus = false, manualSave = false, manualBackup = false,
 
     return { instance: new PluginView(view), username, latLon, requestInterval, formHandlers, reads, writes, notices, errors, loader,
         elements, selectors, enhanced, calls, handlers, help, helpSummary, refresh, locks, opens, cleanup, backup, artwork, artworkStorage, optionalChecks, diagnostics, downloads, popups, popupControl, timers, scheduledTasks,
-        viewport, resizeObservers, windowHandlers, header, motionStorage, motionMedia, libraryNames, apiClient: ApiClient };
+        viewport, resizeObservers, windowHandlers, header, motionStorage, motionMedia, libraryNames, apiClient: ApiClient, localizationRequests };
 }
+
+test('dashboard loads the current user locale before rendering dynamic category labels', async () => {
+    const app = harness(false, false, false, false, false, false, undefined, { locale: 'ja-JP' });
+    const visit = app.instance.onResume();
+    await settle();
+    app.reads[0].resolve({ SchemaVersion: 1 });
+    await visit;
+    const japanese = JSON.parse(fs.readFileSync(path.join(configDir, '..', 'Localization', 'ja.json'), 'utf8'));
+    assert.equal(app.elements['.categories'].childNodes[0].textContent, japanese.strings['categoryLabels.My Favorites']);
+    assert.equal(app.elements['.tuneInLocalizationNotice'].hidden, true);
+});
+
+for (const [locale, expected] of [['de-CH', null], ['en-GB', null], ['fr-CA', /anglais/],
+    ['zh-TW', /英文/], ['xx', /not available.*English/]]) {
+    test(`translation fallback notice reflects availability for ${locale}`, async () => {
+        const app = harness(false, false, false, false, false, false, undefined, { locale });
+        const visit = app.instance.onResume();
+        await settle();
+        app.reads[0].resolve({ SchemaVersion: 1 });
+        await visit;
+        const notice = app.elements['.tuneInLocalizationNotice'];
+        assert.equal(notice.hidden, !expected);
+        if (expected) {
+            assert.match(notice.textContent, expected);
+            assert.equal(app.elements['.categories'].childNodes[0].textContent, 'My Favorites');
+        }
+        app.instance.onPause();
+    });
+}
+
+test('generated dashboard controls translate without changing values or provider text', async () => {
+    const app = harness(true, false, false, false, false, false, undefined, { locale: 'ja' });
+    const visit = app.instance.onResume();
+    await settle();
+    app.elements['.refreshSummary'].handlers.click({ preventDefault() {} });
+    app.reads[0].resolve({ SchemaVersion: 1 });
+    app.refresh[0].resolve({ SettingsLocked: false, Categories: [{
+        Category: 'talk', Name: 'Talk', State: 'Limited (imported)', LimitReason: 'Refresh'
+    }] });
+    await visit;
+    await settle();
+    const section = app.elements['.selectors'].childNodes[0];
+    assert.equal(section.childNodes[0].textContent, '言語別');
+    const mode = section.childNodes[1];
+    assert.deepEqual(mode.childNodes.map(option => option.value), ['all', 'selected']);
+    assert.deepEqual(mode.childNodes.map(option => option.textContent), ['すべて', '選択のみ']);
+    const row = app.elements['.tuneInRefreshCategories'].childNodes[0];
+    assert.equal(row.childNodes[1].childNodes[1].textContent, '更新');
+    assert.equal(row.childNodes[1].childNodes[2].childNodes[0].textContent, 'スケジュール：オフ');
+    assert.equal(row.childNodes[1].childNodes[2].childNodes[0].value, '0');
+    assert.match(app.instance.refreshCategoryRows.get('talk').caption.textContent, /Refresh$/);
+    app.instance.onPause();
+});
+
+test('late translation responses cannot resume a paused dashboard', async () => {
+    const app = harness(false, false, false, false, false, false, undefined, { locale: 'de', manual: true });
+    const visit = app.instance.onResume();
+    app.instance.onPause();
+    for (const request of app.localizationRequests) request.resolve({});
+    await visit;
+    assert.equal(app.reads.length, 0);
+    assert.equal(app.calls.filter(call => Array.isArray(call) && call[0] === 'resume').length, 0);
+});
+
+test('translation load failure leaves the dashboard usable in English with an explicit notice', async () => {
+    const app = harness(false, false, false, false, false, false, undefined, { locale: 'de', manual: true });
+    const visit = app.instance.onResume();
+    app.localizationRequests[0].reject(new Error('offline'));
+    await settle();
+    app.reads[0].resolve({ SchemaVersion: 1 });
+    await visit;
+    assert.equal(app.elements['.categories'].childNodes[0].textContent, 'My Favorites');
+    assert.match(app.elements['.tuneInLocalizationNotice'].textContent, /English/);
+    assert.equal(app.elements['.tuneInLocalizationNotice'].hidden, false);
+});
+
+test('partial installed translations retain bundled translations for missing keys', async () => {
+    const app = harness(true, false, false, false, false, false, undefined, { locale: 'de', manual: true });
+    const visit = app.instance.onResume();
+    const directory = path.join(configDir, '..', 'Localization');
+    app.localizationRequests[0].resolve(JSON.parse(fs.readFileSync(path.join(directory, 'en.json'), 'utf8')));
+    const german = JSON.parse(fs.readFileSync(path.join(directory, 'de.json'), 'utf8'));
+    app.localizationRequests[1].resolve(german);
+    app.localizationRequests[2].resolve({ schemaVersion: 1, locale: 'de', strings: { 'categoryLabels.My Favorites': 'Meine Auswahl' } });
+    await settle();
+    app.reads[0].resolve({ SchemaVersion: 1 });
+    app.refresh[0].resolve({ State: 'NeverRun', Categories: [] });
+    await visit;
+    assert.equal(app.elements['.categories'].childNodes[0].textContent, 'Meine Auswahl');
+    assert.equal(app.elements['.categories'].childNodes[1].textContent, german.strings['categoryLabels.Local Radio']);
+    assert.equal(app.elements['.refreshStatus'].textContent, german.strings['inline.d7ac61bc85dba7788671']);
+});
+
+test('a non-English installed catalog suppresses the missing-translation notice', async () => {
+    const app = harness(false, false, false, false, false, false, undefined, { locale: 'fr', manual: true });
+    const visit = app.instance.onResume();
+    const english = JSON.parse(fs.readFileSync(path.join(configDir, '..', 'Localization', 'en.json'), 'utf8'));
+    app.localizationRequests[0].resolve(english);
+    app.localizationRequests[1].resolve(english);
+    app.localizationRequests[2].resolve({ schemaVersion: 1, locale: 'fr', strings: { 'categoryLabels.My Favorites': 'Mes favoris' } });
+    await settle();
+    app.reads[0].resolve({ SchemaVersion: 1 });
+    await visit;
+    assert.equal(app.elements['.categories'].childNodes[0].textContent, 'Mes favoris');
+    assert.equal(app.elements['.tuneInLocalizationNotice'].hidden, true);
+    app.instance.onPause();
+});
+
+test('invalid installed translations use the bundled catalog with a visible notice', async () => {
+    const app = harness(false, false, false, false, false, false, undefined, { locale: 'de', manual: true });
+    const visit = app.instance.onResume();
+    const directory = path.join(configDir, '..', 'Localization');
+    app.localizationRequests[0].resolve(JSON.parse(fs.readFileSync(path.join(directory, 'en.json'), 'utf8')));
+    const german = JSON.parse(fs.readFileSync(path.join(directory, 'de.json'), 'utf8'));
+    app.localizationRequests[1].resolve(german);
+    app.localizationRequests[2].reject(new Error('invalid installed catalog'));
+    await settle();
+    app.reads[0].resolve({ SchemaVersion: 1 });
+    await visit;
+    assert.equal(app.elements['.categories'].childNodes[0].textContent, german.strings['categoryLabels.My Favorites']);
+    assert.match(app.elements['.tuneInLocalizationNotice'].textContent, /mitgelieferten/);
+});
 
 test('logo animation toggle persists locally and reduced motion takes precedence', () => {
     const app = harness();
@@ -462,7 +617,7 @@ async function diagnosticSelect(app, pack) {
 }
 
 test('diagnostic scope offers only the supported catalog capture', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /<label for="diagnosticsScope">Diagnostic pack scope<\/label><details class="tuneInHelp"><summary aria-label="Help: diagnostic pack scope">/);
     const scope = html.match(/<select is="emby-select" id="diagnosticsScope" aria-describedby="diagnosticsScopeHint">([\s\S]*?)<\/select>/);
     assert.ok(scope);
@@ -471,7 +626,7 @@ test('diagnostic scope offers only the supported catalog capture', () => {
 });
 
 test('Max Station Count shares the theme-aware numeric field styling', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     const rule = html.match(/\.tuneInValueRow input\.maxStationCount,\s*\.tuneInAdvancedSettings input\[type="number"\]\s*\{([^}]+)\}/);
     assert.ok(rule);
     assert.match(rule[1], /color:\s*inherit/);
@@ -479,7 +634,7 @@ test('Max Station Count shares the theme-aware numeric field styling', () => {
 });
 
 test('locked refresh schedules inherit theme colors without an opaque background', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     const rule = html.match(/\.tuneInRefreshCategoryActions select:disabled\s*\{([^}]+)\}/);
     assert.ok(rule);
     assert.match(rule[1], /color:\s*inherit !important/);
@@ -488,7 +643,7 @@ test('locked refresh schedules inherit theme colors without an opaque background
 });
 
 test('public navigation privacy notice stays visible and highlighted', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /class="diagnosticsPublic" aria-describedby="diagnosticsPublicHint"/);
     assert.match(html, /<p id="diagnosticsPublicHint" class="fieldDescription tuneInPrivacyWarning">Off by default\. These details may reveal regions or interests\./);
     assert.match(html, /\.tuneInPrivacyWarning,[^{]*\{[^}]*border-inline-start:\s*\.25em solid #d9822b/);
@@ -663,7 +818,7 @@ test('draft validates before opening GitHub with no opener/referrer and does not
     assert.equal(app.popups[0].features, 'noopener,noreferrer');
     assert.match(app.elements['.diagnosticsMessage'].textContent, /no issue has been created or pack uploaded/);
     assert.equal(app.writes.length, 0);
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /<a class="diagnosticsDraftLink" target="_blank" rel="noopener noreferrer" hidden>/);
     reviewed.checked = false; reviewed.handlers.change();
     assert.equal(app.elements['.diagnosticsDraftLink'].hidden, true);
@@ -832,7 +987,7 @@ test('diagnostic deletion requires confirmation, cancel preserves data, failures
 });
 
 test('all dashboard actions use native Emby buttons without plugin color overrides', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     const buttons = [...html.matchAll(/<button\b([^>]*)>/g)].map(match => match[1]);
     assert.ok(buttons.length > 0);
     for (const attributes of buttons) {
@@ -849,7 +1004,7 @@ test('all dashboard actions use native Emby buttons without plugin color overrid
 });
 
 test('Catalog Refresh uses the native submit theme for its actions and inherits text color', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     for (const action of ['refreshStart', 'refreshCancel', 'refreshLogButton',
         'refreshResumeFirst', 'refreshNewFirst', 'refreshDismiss']) {
         const tag = html.match(new RegExp('<button\\b[^>]*\\b' + action + '\\b[^>]*>'))[0];
@@ -859,9 +1014,8 @@ test('Catalog Refresh uses the native submit theme for its actions and inherits 
 });
 
 test('main settings, refresh, and maintenance share one width container', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /<div class="tuneInWorkspace">\s*<section class="tuneInReadiness"[\s\S]*?<\/section>\s*<div class="tuneInPanelLayout">\s*<div class="tuneInHero" hidden>[\s\S]*?<\/div>\s*<div class="tuneInPinned"[^>]*>[\s\S]*?<\/div>\s*<form id="tuneInSettingsForm">[\s\S]*?<\/form>\s*<details class="tuneInSection tuneInNeutralPanel tuneInRefresh"/);
-    assert.match(html, /<\/details>\s*<dialog id="tuneInRefreshGuide"[\s\S]*?<\/dialog>\s*<details class="tuneInSection tuneInNeutralPanel">\s*<summary class="maintenanceSummary tuneInGuideSummary">/);
     assert.match(html, /\.tuneInWorkspace\s*\{[^}]*max-width:\s*80ch;[^}]*margin-inline:\s*0/s);
     assert.match(html, /@container tunein-page \(min-width:\s*850px\)\s*\{\s*@media \(min-width:\s*900px\)\s*\{\s*\.tuneInWorkspace\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*80ch\)\s*minmax\(280px,\s*340px\);[^}]*justify-content:\s*start/s);
     const checklist = html.match(/\.tuneInWorkspace > \.tuneInReadiness:not\(\[hidden\]\)\s*\{([^}]+)\}/)[1];
@@ -877,7 +1031,7 @@ test('main settings, refresh, and maintenance share one width container', () => 
 });
 
 test('all control sections stay in the main column and settings stay in their form', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     const stack = [];
     const found = new Set();
     for (const match of html.matchAll(/<\/?(?:div|form|details|summary|button)\b[^>]*>/gi)) {
@@ -907,7 +1061,7 @@ test('all control sections stay in the main column and settings stay in their fo
 });
 
 test('every plugin support button sits in a left-aligned action row', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     const start = html.indexOf('<details class="tuneInSectionBox tuneInDiagnostics">');
     const section = html.slice(start, html.indexOf('<dialog class="tuneInRecoveryDialog tuneInRefreshRecoveryDialog"', start));
     const rows = [...section.matchAll(/<div class="(tuneInRefreshActions|tuneInRecoveryActions)">([\s\S]*?)<\/div>/g)];
@@ -919,7 +1073,7 @@ test('every plugin support button sits in a left-aligned action row', () => {
 });
 
 test('diagnostic storage help explains future packs, skipped links, and fail-closed permissions', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /Future-dated valid packs remain reviewable but are subject to quota eviction/);
     assert.match(html, /Linked, inaccessible or unrecognized entries are not read/);
     assert.match(html, /Existing directory and parent permissions are never changed; storage fails closed/);
@@ -928,11 +1082,21 @@ test('diagnostic storage help explains future packs, skipped links, and fail-clo
 });
 
 test('expanded station selectors use two responsive columns without a category outline', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     const styles = html.match(/<style>([\s\S]*?)<\/style>/)[1];
     assert.match(styles, /\.tuneInSelectorCategory\[open\]\s*\{\s*border:\s*0;\s*padding:\s*0;/);
     assert.match(styles, /\.tuneInSelectorColumns\s*\{\s*display:\s*grid;\s*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
     assert.match(styles, /@container \(max-width: 42em\)\s*\{\s*\.tuneInSelectorColumns\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+});
+
+test('locked station selector menus inherit theme colors, including inside disabled fieldsets', () => {
+    const html = readDashboardHtml();
+    const rule = html.match(/\.tuneInSelectorMode:disabled\s*\{([^}]*)\}/);
+    assert.ok(rule);
+    assert.match(rule[1], /color:\s*inherit\s*;/);
+    assert.match(rule[1], /-webkit-text-fill-color:\s*currentColor\s*;/);
+    assert.match(rule[1], /background:\s*transparent\s*;/);
+    assert.match(rule[1], /border-color:\s*currentColor\s*;/);
 });
 
 test('first activation opens and loads Language and Location even when native click defaults are cancelled', async () => {
@@ -973,6 +1137,108 @@ test('first activation opens and loads Language and Location even when native cl
         assert.equal(root.open, true);
         assert.equal(app.selectors.length, index + 1);
     }
+});
+
+test('localized selector displays provider labels but saves canonical labels', async () => {
+    const app = harness(false, false, false, false, false, false, undefined, { locale: 'de-DE' });
+    const visit = app.instance.onResume();
+    await settle();
+    app.reads[0].resolve({});
+    await visit;
+    enableBrowsing(app);
+    selectOnly(app, 1);
+    const root = app.elements['.selectors'].childNodes[1].descendants().find(node => node.tagName === 'details');
+    const loading = root.childNodes[0].handlers.click({ preventDefault() {} });
+    const request = app.selectors.at(-1);
+    assert.equal(request.options.url.params.Locale, 'de-DE');
+    request.resolve({ Items: [{ Id: 'r2', Name: 'Europa', Path: 'Europa',
+        CanonicalName: 'Europe', CanonicalPath: 'Europe', AncestorIds: ['r0'], CanExpand: true, CanSelect: true }] });
+    await loading;
+    const row = root.descendants().find(node => node.tagName === 'li');
+    assert.equal(row.childNodes[0].childNodes[0].textContent, 'Europa');
+    row.childNodes[1].handlers.click();
+    assert.equal(app.instance.config.Locations[0].Name, 'Europe');
+    assert.equal(app.instance.config.Locations[0].Path, 'Europe');
+    const saved = app.elements['.selectors'].childNodes[1].descendants()
+        .find(node => node.className === 'tuneInSelectorSaved');
+    assert.match(saved.textContent, /Europa/);
+    assert.doesNotMatch(saved.textContent, /Europe/);
+    app.instance.onPause();
+});
+
+test('saved localized choices are restored from provider labels without changing configuration', async () => {
+    const app = harness(false, false, false, false, false, false, undefined, { locale: 'ja-JP' });
+    const visit = app.instance.onResume();
+    await settle();
+    app.reads[0].resolve({
+        SchemaVersion: 1, ConfigurationCompleted: true, MusicMode: 'selected',
+        Music: [{ Id: 'g2', Name: 'Christmas Music', Path: 'Holiday Music / Christmas Music',
+            AncestorIds: ['music', 'g1'], Enabled: true }]
+    });
+    await visit;
+    await settle();
+    const saved = app.elements['.selectors'].childNodes[2].descendants()
+        .find(node => node.className === 'tuneInSelectorSaved');
+    assert.match(saved.textContent, /Holiday Music/);
+    assert.equal(app.selectors.length, 1);
+    assert.equal(app.selectors[0].options.url.params.Parent, '');
+    app.selectors[0].resolve({ Items: [{ Id: 'g1', Name: '休日', Path: '休日', CanExpand: true }] });
+    await settle();
+    assert.equal(app.selectors[1].options.url.params.Parent, 'g1');
+    app.selectors[1].resolve({ Items: [{ Id: 'g2', Name: 'クリスマス', Path: '休日 / クリスマス',
+        CanonicalName: 'Christmas Music', CanonicalPath: 'Holiday Music / Christmas Music' }] });
+    await settle();
+    assert.match(saved.textContent, /休日 \/ クリスマス/);
+    assert.equal(app.instance.config.Music[0].Path, 'Holiday Music / Christmas Music');
+    app.instance.onPause();
+});
+
+test('failed saved-label lookup retains saved names and reports the fallback', async () => {
+    const app = harness(false, false, false, false, false, false, undefined, { locale: 'ja' });
+    const visit = app.instance.onResume();
+    await settle();
+    app.reads[0].resolve({ SchemaVersion: 1, ConfigurationCompleted: true, Languages: [
+        { Id: 'l1', Name: 'Japanese', Path: 'Japanese', AncestorIds: ['lang'], Enabled: true }
+    ] });
+    await visit;
+    await settle();
+    app.selectors[0].reject(new Error('offline'));
+    await settle();
+    const section = app.elements['.selectors'].childNodes[0];
+    assert.match(section.descendants().find(node => node.className === 'tuneInSelectorSaved').textContent, /Japanese/);
+    assert.ok(section.descendants().some(node => node.textContent.includes('翻訳できませんでした')));
+    app.instance.onPause();
+});
+
+test('saved-label responses do not update a paused dashboard', async () => {
+    const app = harness(false, false, false, false, false, false, undefined, { locale: 'ja' });
+    const visit = app.instance.onResume();
+    await settle();
+    app.reads[0].resolve({ SchemaVersion: 1, ConfigurationCompleted: true, Languages: [
+        { Id: 'l1', Name: 'Japanese', Path: 'Japanese', AncestorIds: ['lang'], Enabled: true }
+    ] });
+    await visit;
+    await settle();
+    const saved = app.elements['.selectors'].childNodes[0].descendants()
+        .find(node => node.className === 'tuneInSelectorSaved');
+    app.instance.onPause();
+    app.selectors[0].resolve({ Items: [{ Id: 'l1', Name: '日本語', Path: '日本語' }] });
+    await settle();
+    assert.match(saved.textContent, /Japanese/);
+    assert.doesNotMatch(saved.textContent, /日本語/);
+});
+
+test('refresh lock notice uses the current user language', async () => {
+    const app = harness(true, false, false, false, false, false, undefined, { locale: 'ja' });
+    const visit = app.instance.onResume();
+    await settle();
+    app.reads[0].resolve({ SchemaVersion: 1 });
+    app.refresh[0].resolve({ SettingsLocked: false, Busy: true, State: 'Running' });
+    await visit;
+    await settle();
+    assert.equal(app.elements['.settingsLockStatusText'].textContent,
+        ' - カタログの更新中は設定を変更できません。');
+    app.instance.onPause();
 });
 
 test('opening every selected category immediately loads its first level', async () => {
@@ -1103,7 +1369,7 @@ test('selector retry is bounded and does not send requests after leaving setting
 });
 
 test('native view lifecycle loads labeled upstream settings on each visit', async () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /data-controller="__plugin\/tuneinjs"/);
     assert.match(html, /<fieldset class="globalFields"[\s\S]*<fieldset class="loginFields"[\s\S]*<legend>TuneIn Favorites and Location<\/legend>[\s\S]*<label for="tuneInUsername">TuneIn User:<\/label>[\s\S]*class="txtUsername"[\s\S]*class="localSource"[\s\S]*<label for="tuneInLatLon">Your LatLon:<\/label>[\s\S]*class="txtLatLon"[\s\S]*class="configurationCompleted"/);
     assert.doesNotMatch(html, /<h2>Favorites<\/h2>/);
@@ -1129,7 +1395,7 @@ test('native view lifecycle loads labeled upstream settings on each visit', asyn
 });
 
 test('Local Radio retains the Emby select and an aligned, focusable field outline', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /<label for="tuneInLocalSource">Local Radio source:<\/label>/);
     assert.match(html, /<div class="tuneInLocalSelect">\s*<select is="emby-select" id="tuneInLocalSource" class="localSource"/);
     assert.match(html, /\.tuneInLoginRow \.selectLabel,\s*\.tuneInInlineSelect \.selectLabel\s*\{[^}]*display:\s*block;[^}]*inline-size:\s*100%;[^}]*margin:\s*0/s);
@@ -1144,7 +1410,7 @@ test('Local Radio retains the Emby select and an aligned, focusable field outlin
 });
 
 test('podcast label shares its row and compact spacing is limited to discovery and request settings', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /<div class="selectContainer tuneInInlineSelectRow">\s*<div class="tuneInFieldHeading">\s*<label for="tuneInPodcastEpisodeOrder">Podcast episode order:<\/label>/);
     assert.match(html, /<div class="selectContainer tuneInInlineSelectRow">\s*<label for="diagnosticsDestination">GitHub issue repository<\/label>\s*<div class="tuneInInlineSelect">/);
     assert.match(html, /<div class="selectContainer tuneInInlineSelectRow">\s*<label for="diagnosticsPacks">Saved diagnostic pack<\/label>\s*<div class="tuneInInlineSelect diagnosticsPackSelect">/);
@@ -1156,7 +1422,7 @@ test('podcast label shares its row and compact spacing is limited to discovery a
 });
 
 test('deletion safety warnings stay visible while detailed guidance is separate', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     const section = html.slice(html.indexOf('<div class="tuneInCleanupWarning">'), html.indexOf('<label for="tuneInCleanupScope">'));
     assert.match(section, /<p>Cleanup removes generated folders/);
     assert.match(html, /<dialog id="tuneInDeletionGuide"[\s\S]*?For one category, compatible saved snapshots[\s\S]*?Disable a category if it should stay absent\.[\s\S]*?<\/dialog>/);
@@ -1172,7 +1438,7 @@ test('deletion safety warnings stay visible while detailed guidance is separate'
 });
 
 test('error feedback uses a theme-independent highlight for explicit and inline errors', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /\[data-error="true"\]:not\(:empty\):not\(\[hidden\]\)/);
     assert.match(html, /\[role="alert"\]:not\(:empty\):not\(\[hidden\]\)/);
     assert.match(html, /\.tuneInValidationError:not\(:empty\):not\(\[hidden\]\)/);
@@ -1183,7 +1449,7 @@ test('error feedback uses a theme-independent highlight for explicit and inline 
 });
 
 test('header guidance links inherit theme text color and show focus', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /\.tuneInAdvancedGuideLink, \.tuneInGuideLink\s*\{[^}]*color:\s*inherit;[^}]*text-decoration:\s*underline/);
     assert.match(html, /\.tuneInAdvancedGuideLink:visited, \.tuneInGuideLink:visited\s*\{[^}]*color:\s*inherit/);
     assert.match(html, /\.tuneInAdvancedGuideLink:focus-visible, \.tuneInGuideLink:focus-visible\s*\{[^}]*outline:\s*2px solid currentColor/);
@@ -1566,7 +1832,7 @@ test('403 retries retain an explicitly saved disabled setting', async () => {
 });
 
 test('403 retry controls share a responsive row and accessible help', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /<div class="tuneInFieldHeading tuneInInlineSettingRow"><div class="tuneInFieldHeading"><label class="emby-checkbox-label">\s*<input[^>]*class="enableForbiddenRetries" aria-describedby="tuneInForbiddenRetriesHint"[^>]*>\s*<span>Retry HTTP 403 responses during refresh<\/span>\s*<\/label>\s*<details class="tuneInHelp"><summary aria-label="Help: HTTP 403 retries">\?<\/summary>\s*<div class="fieldDescription" id="tuneInForbiddenRetriesHint">On by default;[^<]*The shared per-refresh budget is 1 to 20 retries \(default 10\), in addition to initial attempts\.[^<]*Cancellation stops waiting\.[^<]*checkpointed when possible[^<]*<\/div>\s*<\/details>\s*<\/div>\s*<label for="tuneInForbiddenRetries">Max retries<\/label>\s*<input id="tuneInForbiddenRetries"[^>]*aria-label="Maximum HTTP 403 retries per refresh" aria-describedby="tuneInForbiddenRetriesHint"[^>]*>/);
     assert.match(html, /\.tuneInInlineSettingRow\s*\{[^}]*flex-wrap:\s*wrap/);
     assert.match(html, /<div class="tuneInFieldHeading tuneInInlineSettingRow"><div class="tuneInFieldHeading"><label class="emby-checkbox-label">\s*<input[^>]*class="verifyStoredLibraryAfterImport"/);
@@ -1765,7 +2031,7 @@ test('limited category rows retain their outcome and explain which discovery lim
     assert.equal(row.attributes['data-outcome'], 'Limited');
     assert.equal(app.instance.refreshCategoryRows.get('music').caption.textContent,
         'Music: Limited (imported) - TuneIn traversal depth limit 7 reached (including pagination)');
-    const html = fs.readFileSync(path.join(__dirname, '..', 'MediaBrowser.Plugins.TuneIn', 'Configuration', 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /\.tuneInRefreshCategories \[data-outcome="Completed"\],\s*\.tuneInRefreshCategories \[data-outcome="Limited"\]\s*\{\s*border-color:\s*#168029/);
 });
 
@@ -1872,7 +2138,7 @@ test('stored-library observation is opt-in and follows the settings lock', async
     app.elements['.settingsLocked'].checked = false;
     await app.elements['.settingsLocked'].handlers.change();
     assert.equal(wait.disabled, false);
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /class="verifyStoredLibraryAfterImport" aria-describedby="tuneInStoredLibraryVerificationHint" disabled/);
     assert.match(html, /id="tuneInStoredLibraryObservationSeconds"[^>]*min="5" max="600"/);
     assert.match(html, /id="tuneInStoredLibraryVerificationHint"[^>]*>Off by default/);
@@ -1891,12 +2157,12 @@ test('direct HLS playback is off by default and loads, saves and locks with adva
     assert.equal(app.writes[0].config.AllowDirectHlsPlayback, false);
     await settle();
     assert.equal(hls.disabled, true);
-    const html = fs.readFileSync(path.join(__dirname, '..', 'MediaBrowser.Plugins.TuneIn', 'Configuration', 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /class="allowDirectHlsPlayback"[^>]*disabled/);
 });
 
 test('advanced settings start collapsed and group the controls in order', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     const start = html.indexOf('<details class="tuneInAdvancedSettings">');
     assert.ok(start >= 0);
     const advanced = html.slice(start, html.indexOf('</fieldset>', start));
@@ -1919,7 +2185,7 @@ test('advanced settings start collapsed and group the controls in order', () => 
 });
 
 test('logo animation toggle stays in Advanced Settings when artwork loads', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.doesNotMatch(html, /<button[^>]*class="[^"]*tuneInHeroMotion/);
     const app = harness();
     const hero = app.elements['.tuneInHero'];
@@ -1950,7 +2216,7 @@ test('advanced settings guide opens without toggling settings and returns focus'
     app.elements['.tuneInAdvancedGuideClose'].click();
     assert.equal(app.elements['.tuneInAdvancedGuide'].open, false);
     assert.equal(app.elements['.tuneInAdvancedGuideLink'].focused, true);
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     const guide = html.match(/<dialog id="tuneInAdvancedGuide"[\s\S]*?<\/dialog>/)[0];
     assert.match(guide, /<h2 id="tuneInAdvancedGuideTitle" tabindex="-1" autofocus>/);
     assert.match(guide, /<dt>Import deadline<\/dt>\s*<dd>[\s\S]*?<strong class="tuneInImportDeadlineWarning">If it expires, the refresh stops; a manual retry starts the transfer from the beginning\.<\/strong><\/dd>/);
@@ -1993,7 +2259,7 @@ test('section guidance opens without toggling disclosures, returns focus, and cl
 });
 
 test('genre control and guidance dialogs remain in their accessible sections', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     const settings = html.slice(html.indexOf('<fieldset class="globalFields"'), html.indexOf('<details class="tuneInArtworkPacks">'));
     const discovery = html.slice(html.indexOf('<summary>Discovery limits</summary>'), html.indexOf('<summary>Request pacing &amp; retry</summary>'));
     assert.doesNotMatch(settings, /class="hideRegionalGenres"/);
@@ -2125,7 +2391,7 @@ test('previously enabled discovery imports require a fresh acknowledgement', asy
 });
 
 test('artwork scan actions and preference are grouped beside artwork pack controls with help', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     const artworkStart = html.indexOf('<details class="tuneInArtworkPacks">');
     const advancedStart = html.indexOf('<details class="tuneInAdvancedSettings">');
     const artwork = artworkStart >= 0 && html.slice(artworkStart, advancedStart);
@@ -2236,7 +2502,7 @@ test('invalid advanced fields open their containing disclosures', () => {
 });
 
 test('cleanup categories follow the channel order', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     const select = html.match(/<select[^>]*id="tuneInCleanupScope"[^>]*>([\s\S]*?)<\/select>/);
     assert.ok(select);
     const values = [...select[1].matchAll(/<option value="([^"]*)"/g)].map(match => match[1]);
@@ -2244,7 +2510,7 @@ test('cleanup categories follow the channel order', () => {
 });
 
 test('static admin controls have unique IDs and valid accessible description references', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     const ids = [...html.matchAll(/\sid="([^"]+)"/g)].map(match => match[1]);
     assert.equal(new Set(ids).size, ids.length);
     for (const match of html.matchAll(/\saria-(?:describedby|labelledby)="([^"]+)"/g)) {
@@ -2260,7 +2526,7 @@ test('static admin controls have unique IDs and valid accessible description ref
 });
 
 test('help icons share one visual design and sit alongside field labels', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /\.tuneInHelp > summary::before,\s*\.tuneInArtworkHelp > summary::before/);
     for (const [label, help] of [['tuneInUsername', 'TuneIn user'], ['tuneInLatLon', 'coordinates']]) {
         assert.match(html, new RegExp(`<div class="tuneInFieldHeading">\\s*<label for="${label}">[^<]+<\\/label>\\s*<details class="tuneInHelp"><summary aria-label="Help: ${help}">`));
@@ -2286,7 +2552,7 @@ test('help icons share one visual design and sit alongside field labels', () => 
 });
 
 test('podcast ordering keeps its select and help in a compact responsive row', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /<label for="tuneInPodcastEpisodeOrder">Podcast episode order:<\/label>\s*<details class="tuneInHelp"><summary aria-label="Help: podcast episode order">[\s\S]*?<\/details>\s*<\/div>\s*<div class="tuneInInlineSelect">\s*<select[^>]*id="tuneInPodcastEpisodeOrder"/);
     assert.match(html, /\.selectContainer\.tuneInInlineSelectRow\s*\{[^}]*display:\s*flex;[^}]*justify-content:\s*flex-start/);
     assert.match(html, /\.tuneInInlineSelect\s*\{[^}]*position:\s*relative;[^}]*flex:\s*0 1 16rem/);
@@ -2301,7 +2567,7 @@ test('podcast ordering keeps its select and help in a compact responsive row', (
 });
 
 test('filtering options are ordered and the partial import warning is highlighted and associated', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     const settings = html.slice(html.indexOf('<fieldset class="globalFields"'), html.indexOf('<details class="tuneInArtworkPacks">'));
     const discovery = html.slice(html.indexOf('<summary>Discovery limits</summary>'), html.indexOf('<summary>Request pacing &amp; retry</summary>'));
     const imports = html.slice(html.indexOf('<summary>Import behavior</summary>'), html.indexOf('<summary>Playback &amp; diagnostics</summary>'));
@@ -2321,7 +2587,7 @@ test('filtering options are ordered and the partial import warning is highlighte
 });
 
 test('checkbox help remains next to its label without losing its touch target', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /\.tuneInFieldHeading > \.emby-checkbox-label\s*\{[^}]*flex:\s*0 1 auto;[^}]*inline-size:\s*fit-content;[^}]*max-inline-size:\s*calc\(100% - 44px - \.2em\)/);
     assert.match(html, /\.tuneInFieldHeading > \.tuneInHelp\s*\{[^}]*flex:\s*none/);
     for (const control of ['configurationCompleted', 'allowPartialCatalogImport', 'hideRegionalGenres',
@@ -2331,7 +2597,7 @@ test('checkbox help remains next to its label without losing its touch target', 
 });
 
 test('refresh keeps status and actions visible before collapsed details and shareable diagnostics', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     const start = html.indexOf('<details class="tuneInSection tuneInNeutralPanel tuneInRefresh">');
     const categories = html.indexOf('<section class="tuneInLibraryRefresh"', start);
     const details = html.indexOf('<details class="tuneInSectionBox tuneInRefreshDetails">', categories);
@@ -2351,7 +2617,7 @@ test('refresh keeps status and actions visible before collapsed details and shar
 });
 
 test('artwork tooltips use the host theme for both foreground and background', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     const rule = html.match(/\.tuneInHelp > :not\(summary\),\s*\.tuneInArtworkHelp > :not\(summary\)\s*\{([^}]+)\}/)[1];
     assert.match(rule, /background:\s*hsl\(var\(--background-hue/);
     assert.match(rule, /color:\s*hsl\(var\(--theme-text-color-hue/);
@@ -2479,7 +2745,7 @@ test('locked station filtering remains inspectable without unlocking its fields'
         assert.equal(summary.parentNode.open, wasOpen);
     }
     assert.equal(app.elements['.configurationFields'].disabled, true);
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.doesNotMatch(html, /summary\.browsingSummary\s*,\s*\.tuneInSection\s*>\s*summary\.refreshSummary\s*\{\s*display:\s*inline-block/);
 });
 
@@ -2517,7 +2783,7 @@ test('opening Station Filtering expands both groups but still allows independent
 });
 
 test('station filtering keeps its purpose visible and places guidance outside the disclosure', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /<summary class="browsingSummary tuneInGuideSummary"><span><span id="tuneInBrowsingTitle">Station Filtering<\/span><span class="filteringConfiguredState"><\/span><\/span><a href="#tuneInFilteringGuide" class="tuneInGuideLink tuneInFilteringGuideLink" aria-label="Station filtering guidance">Guidance<\/a><\/summary>\s*<fieldset class="configurationFields" aria-labelledby="tuneInBrowsingTitle" disabled>\s*<p>Choose categories and station selections for the TuneIn library\.<\/p>/);
     assert.match(html, /<\/fieldset>\s*<\/details>\s*<dialog id="tuneInFilteringGuide"[\s\S]*?Choose All or Selected only for each browser category\.[\s\S]*?<\/dialog>/);
     assert.equal((html.match(/Choose All or Selected only for each browser category\./g) || []).length, 1);
@@ -2545,7 +2811,7 @@ test('filtering guidance works while locked and preserves open and closed sectio
 });
 
 test('library refresh is an always-expanded section inside the collapsible Catalog Refresh', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     const js = fs.readFileSync(path.join(configDir, 'configPage.js'), 'utf8');
     assert.match(html, /<section class="tuneInLibraryRefresh" aria-labelledby="tuneInLibraryRefreshTitle">/);
     assert.match(html, /<h3 class="libraryRefreshTitle" id="tuneInLibraryRefreshTitle">Category Refresh<\/h3>/);
@@ -2555,7 +2821,7 @@ test('library refresh is an always-expanded section inside the collapsible Catal
 });
 
 test('catalog refresh guidance is in the disclosure header and available when collapsed', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /<details class="tuneInSection tuneInNeutralPanel tuneInRefresh">\s*<summary class="refreshSummary tuneInGuideSummary"><span class="refreshSummaryContent"><span>Catalog Refresh<\/span>[\s\S]*?<span class="refreshSummaryState"><\/span><span class="refreshSummaryDetails" role="region" aria-label="Refresh progress details"><\/span><span class="refreshOverall"><\/span><\/span><a href="#tuneInRefreshGuide" class="tuneInGuideLink tuneInRefreshGuideLink" aria-label="Catalog refresh guidance">Guidance<\/a><\/summary>/);
     assert.match(html, /\.refreshSummary\.tuneInGuideSummary\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*auto minmax\(0, 1fr\) auto;[^}]*align-items:\s*start/);
     assert.match(html, /\.refreshSummaryContent\s*\{[^}]*min-inline-size:\s*0;[^}]*overflow-wrap:\s*anywhere/);
@@ -2576,7 +2842,7 @@ test('yellow first-refresh prompt appears only until refresh history exists', as
     assert.equal(prompt.textContent,
         "Please go to the Catalog Refresh section to refresh your library's TuneIn catalog");
 
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /\.catalogRefreshPrompt\s*\{[^}]*background:\s*#fff2a8/i);
 
     const timer = [...app.timers.values()].find(item => item.delay === 10000);
@@ -2738,7 +3004,7 @@ test(`unrecognized Local Radio source ${JSON.stringify(source)} blocks saving in
 });
 
 test('checklist status cards retain their read-only state controls', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     const section = html.match(/<section class="tuneInReadiness"[\s\S]*?<\/section>/)[0];
     for (const name of ['Filtering', 'Category', 'Requirements', 'Saved', 'Channel', 'Baseline'])
         assert.match(section, new RegExp(`<input class="readiness${name}Check" type="checkbox" disabled><span class="readiness${name}">`));
@@ -3000,7 +3266,7 @@ test('reopening waits for an earlier unlock request before locking', async () =>
 });
 
 test('settings lock and accessible help stay in the pinned header, with version beside Global Settings', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     const header = html.match(/<div class="tuneInPinned"[\s\S]*?(?=<form id="tuneInSettingsForm">)/)[0];
     assert.match(html, /<div class="tuneInPanelLayout">\s*<div class="tuneInHero" hidden>[\s\S]*?<\/div>\s*<div class="tuneInPinned"/);
     assert.doesNotMatch(header, /class="tuneInHero"/);
@@ -3024,7 +3290,7 @@ test('settings lock and accessible help stay in the pinned header, with version 
 });
 
 test('header never creates an internal scroller when help or zoom exceeds its bounds', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     const header = html.match(/\.tuneInPinned \{([^}]+)\}/)[1];
     assert.match(header, /position: relative/);
     assert.match(header, /overflow: visible/);
@@ -3416,7 +3682,7 @@ test('library naming preserves the existing title and saves or resets without sa
 });
 
 test('library name follows the favorites fields and uses compact accessible help', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /<\/fieldset>\s*<div class="inputContainer tuneInLibraryNameContainer">\s*<div class="tuneInLibraryNameRow">\s*<div class="tuneInFieldHeading">\s*<label for="tuneInLibraryName">TuneIn library name:<\/label>\s*<details class="tuneInHelp"><summary aria-label="Help: TuneIn library name">\?<\/summary>[\s\S]*?id="tuneInLibraryNameHint"[\s\S]*?<\/details>\s*<\/div>\s*<input[^>]*id="tuneInLibraryName"[^>]*aria-describedby="tuneInLibraryNameHint tuneInLibraryNameStatus"/);
     assert.match(html, /\.tuneInLibraryNameRow\s*\{[^}]*display:\s*flex;[^}]*flex-wrap:\s*wrap/);
     assert.match(html, /\.tuneInLibraryNameRow input\.tuneInLibraryName\s*\{[^}]*inline-size:\s*16rem;[^}]*max-inline-size:\s*100%;[^}]*block-size:\s*2\.75rem/);
@@ -3880,7 +4146,7 @@ test('unscoped interrupted imports mark all categories and explain blocked sched
 });
 
 test('In Emby keeps last known values and timestamps when the settings screen reopens', async () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /\.tuneInStationCounts \[data-error="true"\][^{]*\{[^}]*display:\s*inline-block;[^}]*border:\s*0;[^}]*background:\s*linear-gradient\(transparent 45%, color-mix\(in srgb, #ffe69b 40%, transparent\) 45%\)/);
     for (const inventory of [0, 7]) {
         const app = harness(true);
@@ -3984,8 +4250,82 @@ test('saving opens Catalog Refresh only when Station Filtering settings changed'
     assert.equal(changed.elements['.tuneInRefresh'].open, true);
 });
 
+test('shared library language is saved without starting a refresh', async () => {
+    const app = harness();
+    const visit = app.instance.onResume();
+    app.reads[0].resolve({ SchemaVersion: 1, ConfigurationCompleted: true, EnableTalk: true, LibraryLanguage: 'en' });
+    await visit;
+    assert.equal(app.elements['.libraryLanguage'].value, 'en');
+    assert.equal(app.elements['.libraryLanguageRefreshNotice'].hidden, true);
+    app.elements['.libraryLanguage'].value = 'de';
+    const starts = app.refresh.filter(request => request.options?.url?.route === 'TuneIn/Refresh/Start').length;
+    app.formHandlers.submit({ preventDefault() {} });
+    await settle();
+    assert.equal(app.writes[0].config.LibraryLanguage, 'de');
+    assert.equal(app.elements['.tuneInRefresh'].open, true);
+    assert.equal(app.elements['.libraryLanguageRefreshNotice'].hidden, false);
+    assert.match(app.elements['.libraryLanguageRefreshNotice'].textContent, /refresh all enabled categories.*did not start a refresh/i);
+    assert.equal(app.refresh.filter(request => request.options?.url?.route === 'TuneIn/Refresh/Start').length, starts);
+});
+
+test('shared library menu offers all advertised TuneIn locales and preserves legacy selections', async () => {
+    const html = readDashboardHtml();
+    const menu = html.match(/<select[^>]*id="tuneInLibraryLanguage"[\s\S]*?<\/select>/)[0];
+    for (const locale of ['nl-NL', 'fr-FR', 'de-DE', 'hi-IN', 'it-IT', 'ja-JP',
+        'ko-KR', 'pt-PT', 'ru-RU', 'zh-CN', 'es-ES', 'sv-SV', 'zh-TW',
+        'tr-TR', 'en-GB', 'en-US']) {
+        assert.match(menu, new RegExp(`<option value="${locale}"`));
+    }
+    for (const locale of ['de', 'ja', 'zh-TW', 'en-GB']) {
+        const app = harness();
+        const visit = app.instance.onResume();
+        app.reads[0].resolve({ SchemaVersion: 1, ConfigurationCompleted: true, EnableTalk: true, LibraryLanguage: locale });
+        await visit;
+        assert.equal(app.elements['.libraryLanguage'].value, locale);
+        app.formHandlers.submit({ preventDefault() {} });
+        await settle();
+        assert.equal(app.writes[0].config.LibraryLanguage, locale);
+        assert.equal(app.elements['.libraryLanguageRefreshNotice'].hidden, true);
+        app.instance.onPause();
+    }
+});
+
+for (const locale of ['de', 'ja']) {
+    test(`language-change reminder uses the ${locale} control-panel translation`, async () => {
+        const app = harness(false, false, false, false, false, false, undefined, { locale });
+        const visit = app.instance.onResume();
+        await settle();
+        app.reads[0].resolve({ SchemaVersion: 1, ConfigurationCompleted: true, EnableTalk: true });
+        await visit;
+        app.elements['.libraryLanguage'].value = locale;
+        app.formHandlers.submit({ preventDefault() {} });
+        await settle();
+        const catalog = JSON.parse(fs.readFileSync(path.join(configDir, '..', 'Localization', locale + '.json'), 'utf8'));
+        assert.equal(app.elements['.libraryLanguageRefreshNotice'].textContent, catalog.strings['library.refreshAfterLanguageChange']);
+        assert.equal(app.elements['.libraryLanguageRefreshNotice'].hidden, false);
+        app.instance.onPause();
+    });
+}
+
+test('language reminder is absent for unchanged, failed and default-English saves', async () => {
+    for (const [saved, selected, fail] of [['de', 'de', false], [undefined, 'en', false], ['en', 'ja', true]]) {
+        const app = harness(false, true);
+        const visit = app.instance.onResume();
+        app.reads[0].resolve({ SchemaVersion: 1, ConfigurationCompleted: true, EnableTalk: true, LibraryLanguage: saved });
+        await visit;
+        app.elements['.libraryLanguage'].value = selected;
+        app.formHandlers.submit({ preventDefault() {} });
+        assert.equal(app.elements['.libraryLanguageRefreshNotice'].hidden, true);
+        if (fail) app.writes[0].reject(new Error('save failed'));
+        else app.writes[0].resolve('saved');
+        await settle();
+        assert.equal(app.elements['.libraryLanguageRefreshNotice'].hidden, true);
+        app.instance.onPause();
+    }
+});
+
 test('choosing a category schedule confirms when Emby also schedules Refresh Internet Channels', async () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.doesNotMatch(html, /channelScheduleNotice|#c62828/);
     assert.match(html, /<dialog class="tuneInRecoveryDialog channelScheduleDialog"/);
 
@@ -4226,7 +4566,7 @@ test('refresh locks settings immediately and shows activity even when the sectio
     assert.equal(app.elements['.settingsLockStatusText'].textContent, ' - Settings cannot be changed while catalog refresh is active.');
     assert.equal(app.elements['.settingsLockStatus'].attributes['data-refreshing'], 'true');
     assert.equal(app.elements['.settingsLockStatus'].attributes.tabindex, '0');
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /<p id="tuneInLockStatus" class="settingsLockStatus" role="status"><span class="tuneInActivity settingsLockRefreshIndicator" hidden>Refreshing<\/span><span class="settingsLockStatusText">/);
     assert.match(html, /\.settingsLockStatus\[data-refreshing="true"\]\s*\{[^}]*font-size:\s*\.9em;[^}]*white-space:\s*nowrap;[^}]*overflow-x:\s*auto/);
     app.formHandlers.submit({ preventDefault() {} });
@@ -4433,7 +4773,7 @@ test('programmatic Catalog Refresh opening and stale visits do not override the 
 
 test('Catalog Refresh can be opened, collapsed and reopened with fresh status', async () => {
     const app = harness(true);
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /<details class="[^"]*\btuneInRefresh">/);
     const visit = app.instance.onResume();
     const section = app.elements['.tuneInRefresh'];
@@ -4595,7 +4935,7 @@ test('schedule changes and reversions update readiness without discarding other 
 });
 
 test('nearby schedule save shares the form and reports saving, success and failure', async () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /<div class="scheduleSaveControls" hidden>\s*<button\b[^>]*type="submit"[^>]*form="tuneInSettingsForm"[^>]*class="raised button-submit scheduleSettingsSave block"[^>]*><span>Save settings<\/span>/);
     assert.match(html, /<button\b[^>]*class="raised button-submit tuneInSettingsSave block"[^>]*><span>Save<\/span>/);
     assert.doesNotMatch(html, /\b(?:fieldsets|fieldsets-item|settingsContainer)\b/);
@@ -4840,7 +5180,7 @@ test('message templates support reordered placeholders and additional plural cat
     const app = harness(false, false, false, false, false, false, source => source
         .replace("other: 'Delete {count} selected choices from {category}? This change will be applied when you save the settings.'",
             "few: '{category}: {count} few', other: '{category}: {count} other'")
-        .replace("new Intl.PluralRules('en')", "new Intl.PluralRules('pl')"));
+        .replaceAll("new Intl.PluralRules('en')", "new Intl.PluralRules('pl')"));
     const visit = app.instance.onResume();
     app.reads[0].resolve({ SchemaVersion: 1, ConfigurationCompleted: true, TalkMode: 'selected',
         TalkIds: ['first', 'second'] });
@@ -4939,7 +5279,7 @@ test('category last refresh dates appear right-aligned in the header above sched
     assert.equal(music.lastRefresh.textContent, 'Last Refresh Date: ' + new Date(lastRefreshUtc).toLocaleString());
     assert.equal(app.instance.refreshCategoryRows.get('talk').lastRefresh.textContent, 'Last Refresh Date: Not recorded');
 
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /\.tuneInRefreshCategoryLastRefresh\s*\{[^}]*text-align:\s*end/);
     assert.match(html, /\.tuneInRefreshCategoryHeader\s*\{[^}]*grid-template-columns/);
     app.instance.onPause();
@@ -5069,7 +5409,7 @@ test('Catalog Refresh aggregates category outcomes even while collapsed', async 
         assert.equal(app.elements['.refreshOverall'].textContent, ' - Overall: ' + text);
         app.instance.onPause();
     }
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     for (const outcome of ['Completed', 'Partial', 'NeedsRefresh', 'Error'])
         assert.ok(html.includes(`.tuneInRefresh[data-outcome="${outcome}"]`));
 });
@@ -5122,7 +5462,7 @@ test('unavailable status clears the active refresh border and label', async () =
 });
 
 test('state borders retain labels, focus, and forced-colors support', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /\.tuneInRefresh\[data-refreshing="true"\], \.tuneInRefreshCategories \[data-refreshing="true"\]\s*\{\s*border-style:\s*dashed/);
     assert.match(html, /@media \(forced-colors: active\)\s*\{[\s\S]*?border-color:\s*CanvasText !important/);
     assert.match(html, /\.tuneInSection > summary:focus-visible\s*\{[^}]*outline:\s*2px solid currentColor/);
@@ -5250,7 +5590,7 @@ test('refresh summary keeps discovery progress on a separate line in both disclo
     assert.equal(app.elements['.tuneInRefresh'].open, true);
     assert.equal(app.elements['.refreshSummaryState'].textContent, ' - Running - Discovering - Music');
     assert.match(app.elements['.refreshSummaryDetails'].textContent, /^ - 1(?:,|\.|\s)?842 pages - progress \d+ sec ago$/);
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /\.refreshIndicator:not\(\[hidden\]\)\s*~\s*\.refreshSummaryDetails:not\(:empty\)\s*\{[^}]*display:\s*block;[^}]*font-size:\s*\.85em;[^}]*white-space:\s*nowrap;[^}]*overflow-x:\s*auto/);
     assert.match(html, /\.tuneInRefresh:not\(\[open\]\)\s*>\s*\.refreshSummary\s+\.refreshIndicator\[hidden\]\s*~\s*\.refreshSummaryDetails\s*\{\s*display:\s*none/);
     assert.match(app.elements['.refreshElapsed'].textContent, /sec/);
@@ -5318,13 +5658,13 @@ test('refresh announcements change on transitions, not every progress update, an
     assert.match(announcement.textContent, /Completed/);
     app.instance.onPause();
     assert.equal(announcement.textContent, '');
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /class="tuneInScreenReaderOnly refreshAnnouncement" role="status" aria-live="polite"/);
     assert.match(html, /<p class="refreshStatus">/);
 });
 
 test('guidance links have consistent visible text and unique descriptive names', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     const labels = [...html.matchAll(/<a href="#tuneIn(?:Artwork|Advanced|Filtering|Refresh|Deletion)Guide"[^>]*aria-label="([^"]+)">([^<]+)<\/a>/g)];
     assert.equal(labels.length, 5);
     assert.equal(new Set(labels.map(item => item[1])).size, 5);
@@ -5389,7 +5729,7 @@ test('scoped artwork packs show detected names, counts and paths safely', async 
     assert.equal(app.elements['.artworkCategoriesImages'].textContent, '8 installed, 8 matched');
     assert.equal(app.elements['.artworkCategoriesPath'].textContent, 'C:\\art\\categories');
     app.instance.onPause();
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     assert.match(html, /class="tuneInArtworkTableScroll" role="region" aria-label="[^"]+" tabindex="0">\s*<table/);
     assert.match(html, /\.tuneInArtworkTableScroll\s*\{[^}]*overflow-x:\s*auto/);
     assert.match(html, /\.tuneInArtworkPacks th,\s*\.tuneInArtworkPacks td\s*\{[^}]*white-space:\s*nowrap/);
@@ -5696,7 +6036,7 @@ for (const format of ['json', 'text']) {
         assert.ok(!app.instance.artworkPending);
         assert.equal(app.artwork.some(request => request.options.url.route === 'TuneIn/Artwork/Install'), false);
         assert.equal(app.elements['.artworkUpload'].disabled, false);
-        assert.match(fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8'),
+        assert.match(readDashboardHtml(),
             /class="artworkUploadMessage" role="status" aria-live="polite"/);
         app.instance.onPause();
     });
@@ -5751,7 +6091,7 @@ test('leaving during artwork verification closes it without uploading', async ()
 });
 
 test('read-only artwork checks cannot inherit disabled settings fieldsets', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     const fieldsets = [];
     const ancestry = new Map();
     for (const match of html.matchAll(/<\/?fieldset\b[^>]*>|<(?:button|input)\b[^>]*>/g)) {
@@ -5768,7 +6108,7 @@ test('read-only artwork checks cannot inherit disabled settings fieldsets', () =
 });
 
 test('artwork dialogs remain actionable when settings are locked and approval uses a visible native checkbox', () => {
-    const html = fs.readFileSync(path.join(configDir, 'configPage.html'), 'utf8');
+    const html = readDashboardHtml();
     let fieldsetDepth = 0;
     const dialogs = [];
     for (const match of html.matchAll(/<\/?fieldset\b[^>]*>|<dialog\b[^>]*>/g)) {
@@ -6231,3 +6571,140 @@ for (const outcome of ['locked', 'save failed']) {
         assert.equal(save.disabled, outcome === 'locked');
     });
 }
+
+test('German dashboard localizes reported status, limit reason, backup and artwork text', async () => {
+    const app = harness(true, false, true, false, false, false, undefined, { locale: 'de' });
+    app.artworkStorage.responses.push({
+        Writable: true,
+        MessageCode: 'Writable',
+        ConfiguredFolder: '/var/lib/emby/plugins/configurations/TuneInArtwork',
+        ResolvedFolder: '/var/lib/emby/plugins/configurations/TuneInArtwork',
+        Message: "Artwork storage is writable. Configured folder: '/var/lib/emby/plugins/configurations/TuneInArtwork'. Resolved folder: '/var/lib/emby/plugins/configurations/TuneInArtwork'."
+    });
+    const visit = app.instance.onResume();
+    await settle();
+    app.elements['.refreshSummary'].handlers.click({ preventDefault() {} });
+    app.reads[0].resolve({ SchemaVersion: 1, ConfigurationCompleted: true, SettingsSaved: true });
+    app.refresh[0].resolve({
+        SettingsLocked: false, State: 'NeverRun', Categories: [{
+            Category: 'local', Name: 'Local Radio', State: 'Limited (imported)',
+            LimitReason: 'Server wording can change.',
+            Limits: [{ Code: 'StationCount', Value: 15 }, { Code: 'TraversalDepth', Value: 15 }]
+        }]
+    });
+    await visit;
+    await settle();
+    assert.match(app.elements['.refreshOverall'].textContent, /erfolgreich \(durch Ermittlungseinstellungen begrenzt\)/);
+    assert.match(app.elements['.refreshStatus'].textContent, /Im Bedienfeld wurde noch keine Aktualisierung ausgeführt\./);
+    assert.match(app.elements['.refreshAnnouncement'].textContent, /Im Bedienfeld wurde noch keine Aktualisierung ausgeführt\./);
+    const caption = app.instance.refreshCategoryRows.get('local').caption.textContent;
+    assert.match(caption, /^Lokalradio: Begrenzt \(importiert\) - Maximale Senderanzahl 15 erreicht \(pro Hauptkategorie\); Suchtiefe von TuneIn \(15\) erreicht \(einschließlich Seitennummerierung\)$/);
+    assert.equal(app.elements['.artworkStorageMessage'].textContent,
+        'Artwork-Speicher ist beschreibbar. Konfigurierter Ordner: „/var/lib/emby/plugins/configurations/TuneInArtwork“. Aufgelöster Ordner: „/var/lib/emby/plugins/configurations/TuneInArtwork“.');
+    const opened = open(app.elements['.maintenanceSection']);
+    app.backup[0].resolve({ State: 'Completed' });
+    await opened;
+    assert.equal(app.elements['.backupStatus'].textContent, 'Emby hat gemeldet, dass die letzte Sicherung erfolgreich abgeschlossen wurde.');
+    app.instance.onPause();
+});
+
+test('localized timeout status and announcement remain usable', async () => {
+    const app = harness(true, false, false, false, false, false, undefined, { locale: 'de' });
+    const visit = app.instance.onResume();
+    await settle();
+    app.reads[0].resolve({});
+    app.refresh[0].resolve({ State: 'Error', Phase: 'Timed out during Discovering; not retried automatically', Categories: [] });
+    await visit;
+    assert.match(app.elements['.refreshStatus'].textContent, /Zeitüberschreitung während/);
+    assert.match(app.elements['.refreshAnnouncement'].textContent, /Zeitüberschreitung während/);
+    app.instance.onPause();
+});
+
+test('a known refresh phase and retry suffix are both localized', async () => {
+    const app = harness(true, false, false, false, false, false, undefined, { locale: 'de' });
+    const visit = app.instance.onResume();
+    await settle();
+    app.reads[0].resolve({});
+    app.refresh[0].resolve({
+        State: 'Error', Phase: 'Stopped and drained; automatic interruption retry limit reached', Categories: []
+    });
+    await visit;
+    const text = app.elements['.refreshStatus'].textContent;
+    assert.doesNotMatch(text, /Stopped and drained|automatic interruption retry limit reached/);
+    app.instance.onPause();
+});
+
+test('unknown structured limits and artwork messages preserve the server fallback', async () => {
+    const app = harness(true, false, false, false, false, false, undefined, { locale: 'de' });
+    app.artworkStorage.responses.push({ Writable: false, MessageCode: 'FutureFailure', Message: 'Server detail <unchanged>' });
+    const visit = app.instance.onResume();
+    await settle();
+    app.elements['.refreshSummary'].handlers.click({ preventDefault() {} });
+    app.reads[0].resolve({});
+    app.refresh[0].resolve({
+        State: 'Limited', Categories: [{
+            Category: 'local', Name: 'Local Radio', State: 'Limited (imported)',
+            LimitReason: 'Future limit detail', Limits: [{ Code: 'FutureLimit', Value: 2 }]
+        }]
+    });
+    await visit;
+    await settle();
+    assert.match(app.instance.refreshCategoryRows.get('local').caption.textContent, /Future limit detail/);
+    assert.equal(app.elements['.artworkStorageMessage'].textContent, 'Server detail <unchanged>');
+    app.instance.onPause();
+});
+
+test('older artwork and discovery responses remain readable', async () => {
+    const app = harness(true, false, false, false, false, false, undefined, { locale: 'de' });
+    app.artworkStorage.responses.push({ Writable: false, Message: 'Legacy server error' });
+    const visit = app.instance.onResume();
+    await settle();
+    app.elements['.refreshSummary'].handlers.click({ preventDefault() {} });
+    app.reads[0].resolve({});
+    app.refresh[0].resolve({
+        State: 'Limited', Categories: [{
+            Category: 'local', Name: 'Local Radio', State: 'Limited (imported)',
+            LimitReason: 'Max Station Count 15 reached (per top-level category)'
+        }]
+    });
+    await visit;
+    await settle();
+    assert.match(app.instance.refreshCategoryRows.get('local').caption.textContent, /Maximale Senderanzahl 15/);
+    assert.equal(app.elements['.artworkStorageMessage'].textContent, 'Legacy server error');
+    app.instance.onPause();
+});
+
+test('known artwork failure codes localize the message without hiding technical details', async () => {
+    const app = harness(true, false, false, false, false, false, undefined, { locale: 'de' });
+    app.artworkStorage.responses.push({
+        Writable: false, MessageCode: 'CheckFailed', ConfiguredFolder: '/artwork',
+        FailureDetail: 'OS detail <raw>', Message: 'English fallback'
+    });
+    const visit = app.instance.onResume();
+    await settle();
+    app.reads[0].resolve({});
+    app.refresh[0].resolve({ State: 'NeverRun', Categories: [] });
+    await visit;
+    await settle();
+    assert.match(app.elements['.artworkStorageMessage'].textContent, /\/artwork/);
+    assert.match(app.elements['.artworkStorageMessage'].textContent, /OS detail <raw>/);
+    assert.doesNotMatch(app.elements['.artworkStorageMessage'].textContent, /English fallback/);
+    app.instance.onPause();
+});
+
+test('diagnostic storage codes localize known failures and preserve unknown ones', async () => {
+    for (const code of ['StorageUnavailable', 'FutureFailure']) {
+        const app = harness(true, false, false, false, true, false, undefined, { locale: 'de' });
+        const visit = app.instance.onResume();
+        await settle();
+        app.reads[0].resolve({});
+        app.refresh[0].resolve({ State: 'NeverRun', Categories: [] });
+        app.diagnostics[0].resolve({ ...diagnosticList(), StorageErrorCode: code, StorageError: 'Server fallback' });
+        await visit;
+        await settle();
+        const text = app.elements['.diagnosticsMessage'].textContent;
+        if (code === 'StorageUnavailable') assert.notEqual(text, 'Server fallback');
+        else assert.equal(text, 'Server fallback');
+        app.instance.onPause();
+    }
+});

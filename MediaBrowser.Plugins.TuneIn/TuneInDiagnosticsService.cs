@@ -130,6 +130,7 @@ namespace MediaBrowser.Plugins.TuneIn
                 CaptureAvailable = latest != null && storageError == null, LatestRefresh = latest, Packs = packs,
                 Repository = destination, SavedRepository = saved,
                 ReportingError = error, StorageError = storageError, UnreadablePacks = unreadable,
+                StorageErrorCode = storageError == null ? null : "StorageUnavailable",
                 HasStoredPacks = hasStoredPacks, FutureDatedPacks = packs.Count(pack => pack.CapturedUtc > currentTime)
             };
         }

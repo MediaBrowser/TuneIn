@@ -9,6 +9,7 @@
   <ItemGroup>
     <None Remove="Configuration\configPage.html" />
     <None Remove="Configuration\configPage.js" />
+    <None Remove="Configuration\localization.js" />
     <None Remove="Images\backdrop.png" />
     <None Remove="Images\primary.png" />
     <None Remove="Images\thumb.png" />
@@ -30,6 +31,8 @@
     <EmbeddedResource Include="..\THIRD-PARTY-NOTICES.txt" LogicalName="MediaBrowser.Plugins.TuneIn.Licenses.ThirdPartyNotices.txt" />
     <EmbeddedResource Include="Configuration\configPage.html" />
     <EmbeddedResource Include="Configuration\configPage.js" />
+    <EmbeddedResource Include="Configuration\localization.js" />
+    <EmbeddedResource Include="Localization\*.json" />
     <EmbeddedResource Include="Images\backdrop.png" />
     <EmbeddedResource Include="Images\tunein-menu.svg" />
     <EmbeddedResource Include="Images\primary.png" />

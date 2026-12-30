@@ -127,6 +127,7 @@ namespace MediaBrowser.Plugins.TuneIn
         public string State { get; set; }
         public DateTime? LastRefreshUtc { get; set; }
         public string LimitReason { get; set; }
+        public TuneInDiscoveryLimit[] Limits { get; set; }
         public TuneInStationCounts StationCounts { get; set; }
         public string StoredLibraryVerification { get; set; }
     }
@@ -189,6 +190,7 @@ namespace MediaBrowser.Plugins.TuneIn
         private readonly Dictionary<string, DateTime?> categoryLastRefreshDates = new Dictionary<string, DateTime?>(StringComparer.Ordinal);
         private readonly Dictionary<string, string> storedLibraryVerification = new Dictionary<string, string>(StringComparer.Ordinal);
         private readonly Dictionary<string, string> categoryLimitReasons = new Dictionary<string, string>(StringComparer.Ordinal);
+        private readonly Dictionary<string, List<TuneInDiscoveryLimit>> categoryLimits = new Dictionary<string, List<TuneInDiscoveryLimit>>(StringComparer.Ordinal);
         private string categoryStateKey;
         private bool hasCompleteBaseline;
         private bool hasSuccessfulCategoryRefresh;
@@ -236,11 +238,14 @@ namespace MediaBrowser.Plugins.TuneIn
         {
             internal string ConfigurationKey { get; }
             internal Dictionary<string, ChannelItemResult> Folders { get; }
+            internal HashSet<string> LocalizedFolders { get; }
 
-            internal CommittedCatalogue(string configurationKey, Dictionary<string, ChannelItemResult> folders)
+            internal CommittedCatalogue(string configurationKey, Dictionary<string, ChannelItemResult> folders,
+                HashSet<string> localizedFolders = null)
             {
                 ConfigurationKey = configurationKey;
                 Folders = folders;
+                LocalizedFolders = localizedFolders ?? new HashSet<string>(StringComparer.Ordinal);
             }
         }
 
@@ -337,6 +342,8 @@ namespace MediaBrowser.Plugins.TuneIn
                     LastRefreshUtc = categoryLastRefreshDates.TryGetValue(category, out var lastRefreshUtc) ? lastRefreshUtc : null,
                     LimitReason = categoryStates.TryGetValue(category, out var limitedState) && limitedState.StartsWith("Limited", StringComparison.Ordinal)
                         && categoryLimitReasons.TryGetValue(category, out var reason) ? reason : null,
+                    Limits = categoryStates.TryGetValue(category, out var limitState) && limitState.StartsWith("Limited", StringComparison.Ordinal)
+                        && categoryLimits.TryGetValue(category, out var limits) ? limits?.ToArray() : null,
                     StationCounts = categoryCounts.TryGetValue(category, out var counts) ? CountsForStatus(category, counts) : null,
                     StoredLibraryVerification = storedLibraryVerification.TryGetValue(category, out var verification) ? verification : null
                 }).ToArray();
@@ -1066,6 +1073,7 @@ namespace MediaBrowser.Plugins.TuneIn
             categoryCounts.Clear();
             categoryLastRefreshDates.Clear();
             categoryLimitReasons.Clear();
+            categoryLimits.Clear();
             hasCompleteBaseline = false;
             hasSuccessfulCategoryRefresh = false;
             dirtyCategory = null;
@@ -1086,6 +1094,7 @@ namespace MediaBrowser.Plugins.TuneIn
                     if (category.Category == "music" && MusicSubgenresNeedRefresh(snapshot, category))
                         categoryStates[category.Category] = "Needs refresh (music subgenre setting changed)";
                     categoryLimitReasons[category.Category] = category.DiscoveryLimitReason;
+                    categoryLimits[category.Category] = category.DiscoveryLimits;
                     if (category.StationCounts != null)
                         categoryCounts[category.Category] = category.StationCounts.Copy();
                     categoryLastRefreshDates[category.Category] = category.LastRefreshUtc;
@@ -1166,13 +1175,14 @@ namespace MediaBrowser.Plugins.TuneIn
         internal bool TryGetCommitted(ConfigurationSnapshot snapshot, string folder, out ChannelItemResult result)
         {
             result = null;
-            if (snapshot == null || string.IsNullOrEmpty(folder)) return false;
+            if (snapshot == null) return false;
+            folder = folder ?? string.Empty;
             Task activeRun;
             lock (gate)
             {
-                if (work == null || work.IsCompleted) return false;
                 if (committed.ConfigurationKey == snapshot.Key)
-                    return CopyCommitted(committed, folder, out result);
+                    return (work != null && !work.IsCompleted || committed.LocalizedFolders.Contains(folder))
+                        && CopyCommitted(committed, folder, out result);
                 activeRun = work;
             }
 
@@ -1181,14 +1191,16 @@ namespace MediaBrowser.Plugins.TuneIn
             catch (Exception error)
             {
                 logger?.Error("TuneIn committed catalog could not be read ({0}).", error.GetType().Name);
+                throw new InvalidOperationException("The saved TuneIn catalog cannot be read safely.", error);
             }
             var loaded = BuildCommitted(checkpoint != null && checkpoint.ConfigurationKey == snapshot.Key
                 ? checkpoint : null, snapshot.Key);
             lock (gate)
             {
-                if (work != activeRun || work.IsCompleted) return false;
+                if (work != activeRun) return false;
                 if (committed.ConfigurationKey != snapshot.Key) committed = loaded;
-                return CopyCommitted(committed, folder, out result);
+                return (work != null && !work.IsCompleted || committed.LocalizedFolders.Contains(folder))
+                    && CopyCommitted(committed, folder, out result);
             }
         }
 
@@ -1210,21 +1222,34 @@ namespace MediaBrowser.Plugins.TuneIn
             Type = item.Type,
             ContentType = item.ContentType,
             MediaType = item.MediaType,
-            ImageUrl = item.ImageUrl
+            ImageUrl = item.ImageUrl,
+            LockedFields = item.LockedFields?.ToArray()
         };
 
         private static CommittedCatalogue BuildCommitted(TuneInRefreshCheckpoint checkpoint, string key)
         {
             var folders = new Dictionary<string, ChannelItemResult>(StringComparer.Ordinal);
+            var localized = new HashSet<string>(StringComparer.Ordinal);
+            var roots = new List<ChannelItemInfo>();
             foreach (var category in checkpoint?.Categories ?? new List<TuneInCategorySnapshot>())
             {
                 if (checkpoint.CleanedCategories.Contains(category.Category)) continue;
+                roots.Add(new ChannelItemInfo { Id = category.RootId, Name = category.RootName, Type = ChannelItemType.Folder,
+                    LockedFields = category.RootLockedFields?.ToArray() });
                 foreach (var folder in category.Folders)
                 {
                     folders[folder.Id] = TuneInStagedImport.RestoreFolder(folder);
+                    if (category.UseCommittedBrowsing
+                        || !string.IsNullOrEmpty(category.LibraryLanguage) && category.LibraryLanguage != "en")
+                        localized.Add(folder.Id);
                 }
             }
-            return new CommittedCatalogue(key, folders);
+            if (localized.Count != 0)
+            {
+                folders[string.Empty] = new ChannelItemResult { Items = roots };
+                localized.Add(string.Empty);
+            }
+            return new CommittedCatalogue(key, folders, localized);
         }
 
         private async Task<RetryOutcome> ExecuteAsync(ConfigurationSnapshot snapshot, string requestedCategory, CancellationToken serverToken,
@@ -1383,6 +1408,11 @@ namespace MediaBrowser.Plugins.TuneIn
                     var channel = categories.Length == 0 ? null
                         : getChannel() ?? throw new InvalidOperationException("TuneIn channel is not registered.");
                     var roots = enabled.Select(category => channel.GetCategoryRoot(snapshot, category)).ToArray();
+                    foreach (var category in categories)
+                    {
+                        var root = roots[Array.IndexOf(enabled, category)];
+                        root.Name = TuneInLocalizationService.BundledCategoryName(snapshot.Value.LibraryLanguage, root.Name);
+                    }
                     var mayScope = allowScopedImport && compatible && !needsRebuild
                         && !checkpoint.NeedsImport && checkpoint.PendingCategories.Count == 0
                         && (dirtyAtStart == null || checkpoint.DirtyImportWasScoped
@@ -1528,6 +1558,9 @@ namespace MediaBrowser.Plugins.TuneIn
                                     || checkpoint.CleanedCategories.Contains(category)
                                     || checkpoint.DirtyCategory != null && checkpoint.DirtyCategory != category)
                                     return;
+                                if (listings.TryGetValue(category, out var currentListing)
+                                    && (currentListing.LibraryLanguage ?? "en") != (snapshot.Value.LibraryLanguage ?? "en"))
+                                    return;
                                 if (pacing.Passes == 0)
                                 {
                                     if (entries < snapshot.Value.ProgressiveFirstEntries) return;
@@ -1545,6 +1578,8 @@ namespace MediaBrowser.Plugins.TuneIn
                                 else saved = channel.ReadCategorySnapshot(snapshot, category, linked.Token, saved) ?? saved;
                                 var candidate = discovery.CreateDiscoveryPreview(category, saved,
                                     id => directory.MembershipKey(snapshot, id));
+                                candidate.LibraryLanguage = snapshot.Value.LibraryLanguage ?? "en";
+                                candidate.UseCommittedBrowsing = saved?.UseCommittedBrowsing == true;
                                 if (category == "music") candidate.MusicSubgenres = saved?.MusicSubgenres;
                                 SaveDiscovery(linked.Token, force: true);
                                 listings[category] = candidate;
@@ -1593,6 +1628,15 @@ namespace MediaBrowser.Plugins.TuneIn
                                 logger?.Warn("TuneIn discovery for {0}: {1}. Retaining existing in-scope entries.",
                                     category, staged.DiscoveryLimitReason);
                             }
+                            if (previous != null
+                                && (previous.LibraryLanguage ?? "en") != (snapshot.Value.LibraryLanguage ?? "en")
+                                && staged.DiscoveryIncomplete)
+                            {
+                                partial.Add(category);
+                                cannotApply = true;
+                                Update(() => categoryStates[category] = "Incomplete (language unchanged)");
+                                continue;
+                            }
                             var discoveredStations = staged.StationIds(id =>
                             {
                                 linked.Token.ThrowIfCancellationRequested();
@@ -1636,6 +1680,10 @@ namespace MediaBrowser.Plugins.TuneIn
                                 cannotApply = true;
                                 continue;
                             }
+                            categorySnapshot.LibraryLanguage = snapshot.Value.LibraryLanguage ?? "en";
+                            categorySnapshot.UseCommittedBrowsing = previous?.UseCommittedBrowsing == true
+                                || categorySnapshot.LibraryLanguage == "en"
+                                    && previous != null && (previous.LibraryLanguage ?? "en") != "en";
                             if (category == "music")
                                 // Limited discovery still ran with the current setting; only skipped links make it incomplete.
                                 categorySnapshot.MusicSubgenres = staged.DiscoveryIncomplete
@@ -1654,6 +1702,8 @@ namespace MediaBrowser.Plugins.TuneIn
                             }
 
                             if (previous == null || previous.Fingerprint != categorySnapshot.Fingerprint
+                                || (previous.LibraryLanguage ?? "en") != categorySnapshot.LibraryLanguage
+                                || previous.RootName != categorySnapshot.RootName
                                 || previous.DiscoveryPartial != categorySnapshot.DiscoveryPartial
                                 || previous.DiscoveryLimitReason != categorySnapshot.DiscoveryLimitReason)
                                 changed.Add(category);
@@ -1789,6 +1839,24 @@ namespace MediaBrowser.Plugins.TuneIn
                                     status.ImportProgress = null;
                                     status.LastProgressUtc = clock();
                                 });
+                                var namesBeforeImport = new Dictionary<string, TuneInCategorySnapshot>(StringComparer.Ordinal);
+                                foreach (var category in appliedCategories)
+                                {
+                                    importToken.ThrowIfCancellationRequested();
+                                    var root = roots[Array.IndexOf(enabled, category)];
+                                    if (!categories.Contains(category) && listings[category].RootName != null)
+                                        root.Name = listings[category].RootName;
+                                    var baseline = checkpoint.Categories.FirstOrDefault(value => value.Category == category);
+                                    var actual = channel.ReadCategorySnapshot(snapshot, category, importToken, baseline);
+                                    namesBeforeImport[category] = actual;
+                                    TuneInStagedImport.ReconcileExistingNames(listings[category], actual);
+                                    if (actual?.RootName != null)
+                                    {
+                                        root.Name = listings[category].RootName ?? root.Name;
+                                        root.LockedFields = listings[category].RootLockedFields?.ToArray();
+                                        root.ForceUpdate |= root.Name != actual.RootName;
+                                    }
+                                }
                                 var staged = TuneInStagedImport.ForChannel(importedRoots, importedListings, importToken,
                                     (total, served) => Update(() =>
                                     {
@@ -1848,6 +1916,10 @@ namespace MediaBrowser.Plugins.TuneIn
                                 staged.Verify();
                                 diagnostics.ImportVerified();
                                 importToken.ThrowIfCancellationRequested();
+                                foreach (var category in appliedCategories)
+                                    if ((listings[category].LibraryLanguage ?? "en") != "en"
+                                        || (namesBeforeImport[category]?.LibraryLanguage ?? "en") != "en")
+                                        channel.ApplyCategoryRootName(snapshot, listings[category], namesBeforeImport[category], importToken);
                                 foreach (var root in appliedRoots)
                                     updateArtwork?.Invoke(channel, root.Id, importToken);
                                 foreach (var category in appliedCategories)
@@ -1908,6 +1980,7 @@ namespace MediaBrowser.Plugins.TuneIn
                                 categoryStates[category] = listings[category].DiscoveryPartial ? "Partial (applied)"
                                     : listings[category].DiscoveryLimitReason != null ? "Limited (imported)" : "Imported";
                                 categoryLimitReasons[category] = listings[category].DiscoveryLimitReason;
+                                categoryLimits[category] = listings[category].DiscoveryLimits;
                             }
                         if (snapshot.Value.VerifyStoredLibraryAfterImport && !discoveryPreview)
                             await ObserveStoredLibrary(snapshot, channel, appliedCategories.Select(category => listings[category]).ToArray(),
@@ -1959,6 +2032,7 @@ namespace MediaBrowser.Plugins.TuneIn
                                 categoryStates[category] = partial.Contains(category) ? "Partial (unchanged)"
                                     : listings[category].DiscoveryLimitReason != null ? "Limited (unchanged)" : "Unchanged";
                                 categoryLimitReasons[category] = listings[category].DiscoveryLimitReason;
+                                categoryLimits[category] = listings[category].DiscoveryLimits;
                             }
                         status.CategoriesSkipped = didImport ? 0 : completed.Count(category => !progressivelyApplied.Contains(category));
                     }

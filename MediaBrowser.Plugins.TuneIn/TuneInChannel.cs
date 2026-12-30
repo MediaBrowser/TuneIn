@@ -78,7 +78,7 @@ namespace MediaBrowser.Plugins.TuneIn
                 if (TuneInRefreshService.TryGetCommitted(snapshot, query.FolderId, out var old))
                 {
                     directory.CheckCurrent(snapshot, cancellationToken);
-                    return Task.FromResult(old);
+                    return Task.FromResult(PreserveStoredNames(query.FolderId, old, cancellationToken));
                 }
             }
             TuneInCatalogueSession session;
@@ -91,12 +91,69 @@ namespace MediaBrowser.Plugins.TuneIn
                 }
                 session = browseCache;
             }
-            return new TuneInBrowsing(directory, GetDefaultImages, FolderImage).GetItemsAsync(query.FolderId, cancellationToken, session, snapshot);
+            return GetBrowsingItems(snapshot, query.FolderId, session, cancellationToken);
+        }
+
+        private async Task<ChannelItemResult> GetBrowsingItems(ConfigurationSnapshot snapshot, string folder,
+            TuneInCatalogueSession session, CancellationToken token)
+        {
+            var result = await new TuneInBrowsing(directory, GetDefaultImages, FolderImage)
+                .GetItemsAsync(folder, token, session, snapshot).ConfigureAwait(false);
+            if (string.IsNullOrEmpty(folder)
+                && TuneInRefreshService.TryGetCommitted(snapshot, null, out var committed))
+            {
+                var names = committed.Items.Where(item => !string.IsNullOrEmpty(item.Name))
+                    .ToDictionary(item => item.Id, item => item, StringComparer.Ordinal);
+                foreach (var item in result.Items)
+                    if (names.TryGetValue(item.Id, out var saved))
+                    {
+                        item.Name = saved.Name;
+                        item.LockedFields = saved.LockedFields?.ToArray();
+                    }
+                result = PreserveStoredNames(null, result, token);
+            }
+            return result;
+        }
+
+        internal ChannelItemResult PreserveStoredNames(string folderId, ChannelItemResult result, CancellationToken token)
+        {
+            if (library == null) return result;
+            token.ThrowIfCancellationRequested();
+            var channel = TuneInLibraryIdentity.Find(library);
+            if (channel == null) return result;
+            var parentId = channel.InternalId;
+            if (!string.IsNullOrEmpty(folderId))
+            {
+                var parents = library.GetItemList(new InternalItemsQuery
+                { ExternalId = folderId, IsFolder = true, Limit = 2 }, token)
+                    .Where(item => item.ExternalId == folderId && item is Folder).ToArray();
+                if (parents.Length == 0) return result;
+                if (parents.Length != 1)
+                    throw new InvalidOperationException("The stored TuneIn folder is ambiguous.");
+                parentId = parents[0].InternalId;
+            }
+            var existing = library.GetItemList(new InternalItemsQuery
+            { ParentIds = new[] { parentId }, Recursive = false, Limit = TuneInStagedImport.MaxItems + 1 }, token);
+            if (existing.Length > TuneInStagedImport.MaxItems)
+                throw new InvalidOperationException("The stored TuneIn folder exceeds its inventory limit.");
+            var byId = existing.Where(item => !string.IsNullOrEmpty(item.ExternalId))
+                .GroupBy(item => item.ExternalId, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.Ordinal);
+            foreach (var item in result.Items)
+            {
+                if (!byId.TryGetValue(item.Id, out var matches)) continue;
+                if (matches.Length != 1)
+                    throw new InvalidOperationException("The stored TuneIn item is ambiguous.");
+                item.Name = matches[0].Name ?? item.Name;
+                item.LockedFields = matches[0].LockedFields?.ToArray();
+            }
+            return result;
         }
 
         internal Task<ChannelItemResult> GetRefreshChannelItems(string folder, TuneInCatalogueSession session,
             bool strict, CancellationToken token) =>
-            new TuneInBrowsing(directory, GetDefaultImages, FolderImage).GetItemsAsync(folder, token, session);
+            new TuneInBrowsing(directory, GetDefaultImages, FolderImage, directory.Snapshot().Value.LibraryLanguage)
+                .GetItemsAsync(folder, token, session);
 
         internal ChannelItemInfo GetCategoryRoot(ConfigurationSnapshot snapshot, string category) =>
             new TuneInBrowsing(directory, GetDefaultImages, FolderImage).CategoryRoot(snapshot, category);
@@ -216,6 +273,9 @@ namespace MediaBrowser.Plugins.TuneIn
                 && (previous != null || category != "presets" && (category != "local" || snapshot.LocalSource != "coordinates")
                     || item.ExternalId == rootId)).ToArray();
             if (roots.Length == 0) return null;
+            var exactRoots = roots.Where(item => item.ExternalId == rootId).ToArray();
+            if (exactRoots.Length > 1)
+                throw new InvalidOperationException("The stored TuneIn category root is ambiguous.");
             if (requireExactInventory && (roots.Length != 1 || !(roots[0] is Folder)
                 || roots[0].ParentId != channel.InternalId || roots[0].ExternalId != rootId))
                 throw new InvalidOperationException("The stored TuneIn category root is ambiguous.");
@@ -251,8 +311,7 @@ namespace MediaBrowser.Plugins.TuneIn
                 reachable.UnionWith(ancestry);
             }
             var metadata = (previous?.Folders.SelectMany(folder => folder.Items) ?? Enumerable.Empty<TuneInItemSnapshot>())
-                .GroupBy(item => directory.MembershipKey(snapshot, item.Id), StringComparer.Ordinal)
-                .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
+                .ToLookup(item => directory.MembershipKey(snapshot, item.Id), StringComparer.Ordinal);
             var folders = new Dictionary<string, TuneInFolderSnapshot>(StringComparer.Ordinal)
             { [rootId] = new TuneInFolderSnapshot { Id = rootId } };
             var folderItemIds = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal)
@@ -286,12 +345,26 @@ namespace MediaBrowser.Plugins.TuneIn
                         throw new InvalidOperationException("The stored TuneIn folder contains ambiguous item identities.");
                     if (added)
                     {
-                        metadata.TryGetValue(directory.MembershipKey(snapshot, id), out var savedMetadata);
+                        var candidates = metadata[directory.MembershipKey(snapshot, id)].ToArray();
+                        var matching = candidates.Where(value => value.Id == id).ToArray();
+                        var savedMetadata = matching.Length != 0 ? matching[0] : candidates.Length == 1 ? candidates[0] : null;
+                        var ambiguous = matching.Length == 0 && candidates.Length > 1
+                            || matching.Length > 1 && matching.Any(value =>
+                                value.Name != matching[0].Name || value.ManagedName != matching[0].ManagedName
+                                || value.PreserveName != matching[0].PreserveName);
+                        var actualName = item.Name ?? "";
+                        var managedName = savedMetadata?.ManagedName ?? savedMetadata?.Name
+                            ?? directory.Resolve(snapshot, id).Name ?? "";
+                        var preserveName = item.IsLocked || (item.LockedFields?.Contains(MetadataFields.Name) ?? false)
+                            || ambiguous || (savedMetadata == null ? actualName != managedName
+                                : actualName != savedMetadata.Name
+                                    || savedMetadata.PreserveName && actualName != managedName);
                         listing.Items.Add(new TuneInItemSnapshot
                         {
-                            Id = id, Name = item.Name ?? "", Type = isFolder ? "Folder" : "Media",
+                            Id = id, Name = actualName, Type = isFolder ? "Folder" : "Media",
                             MediaType = savedMetadata?.MediaType ?? "Audio", ContentType = savedMetadata?.ContentType ?? "Song",
-                            ImageUrl = savedMetadata?.ImageUrl ?? ""
+                            ImageUrl = savedMetadata?.ImageUrl ?? "", ManagedName = managedName,
+                            PreserveName = preserveName, LockedFields = item.LockedFields?.ToArray()
                         });
                     }
                     if (isFolder)
@@ -315,8 +388,25 @@ namespace MediaBrowser.Plugins.TuneIn
                 Category = category, RootId = rootId, Folders = folders.Values.ToList(),
                 DiscoveryPartial = previous?.DiscoveryPartial == true,
                 DiscoveryLimitReason = previous?.DiscoveryLimitReason,
-                MusicSubgenres = previous?.MusicSubgenres
+                DiscoveryLimits = previous?.DiscoveryLimits,
+                MusicSubgenres = previous?.MusicSubgenres,
+                LibraryLanguage = previous?.LibraryLanguage,
+                UseCommittedBrowsing = previous?.UseCommittedBrowsing == true
             };
+            if (exactRoots.Length == 1)
+            {
+                var existingRoot = exactRoots[0];
+                var managedRootName = previous?.RootManagedName ?? previous?.RootName
+                    ?? directory.Resolve(snapshot, rootId).Name ?? "";
+                result.RootName = existingRoot.Name ?? "";
+                result.RootManagedName = managedRootName;
+                result.RootLockedFields = existingRoot.LockedFields?.ToArray();
+                result.PreserveRootName = existingRoot.IsLocked
+                    || (existingRoot.LockedFields?.Contains(MetadataFields.Name) ?? false)
+                    || (previous?.RootName == null ? result.RootName != managedRootName
+                        : result.RootName != previous.RootName
+                            || previous.PreserveRootName && result.RootName != managedRootName);
+            }
             result.Fingerprint = TuneInStagedImport.Fingerprint(result.Folders);
             return result;
         }
@@ -390,6 +480,38 @@ namespace MediaBrowser.Plugins.TuneIn
                     if (packVersion != null) folder.SetProviderId(packProvider, previousPackVersion ?? "");
                     throw;
                 }
+            }
+        }
+
+        internal void ApplyCategoryRootName(ConfigurationSnapshot snapshot, TuneInCategorySnapshot target,
+            TuneInCategorySnapshot beforeImport, CancellationToken token)
+        {
+            if (library == null || target.RootName == null) return;
+            directory.CheckCurrent(snapshot, token);
+            var channel = TuneInLibraryIdentity.Require(library);
+            var roots = library.GetItemList(new InternalItemsQuery
+            { ParentIds = new[] { channel.InternalId }, Recursive = false, IsFolder = true, Limit = TuneInStagedImport.MaxFolders + 1 }, token)
+                .Where(item => item.ExternalId == target.RootId && item is Folder).ToArray();
+            if (roots.Length != 1)
+                throw new InvalidOperationException("The TuneIn category root could not be uniquely verified after import.");
+            var root = roots[0];
+            var current = root.Name ?? "";
+            var wasKnown = beforeImport?.RootName ?? directory.Resolve(snapshot, target.RootId).Name ?? "";
+            if (root.IsLocked || (root.LockedFields?.Contains(MetadataFields.Name) ?? false)
+                || current != wasKnown && current != target.RootName)
+            {
+                target.RootName = current;
+                target.PreserveRootName = true;
+                target.RootLockedFields = root.LockedFields?.ToArray();
+                return;
+            }
+            if (current == target.RootName) return;
+            root.Name = target.RootName;
+            try { library.UpdateItem(root, channel, ItemUpdateType.MetadataEdit); }
+            catch
+            {
+                root.Name = current;
+                throw;
             }
         }
 

@@ -18,13 +18,15 @@ namespace MediaBrowser.Plugins.TuneIn
         private readonly TuneInDirectory directory;
         private readonly Func<string, string> image;
         private readonly Func<NavigationEntry, string> folderImage;
+        private readonly string libraryLanguage;
 
         internal TuneInBrowsing(TuneInDirectory directory, Func<string, string> image,
-            Func<NavigationEntry, string> folderImage = null)
+            Func<NavigationEntry, string> folderImage = null, string libraryLanguage = null)
         {
             this.directory = directory;
             this.image = image;
             this.folderImage = folderImage;
+            this.libraryLanguage = libraryLanguage;
         }
 
         public async Task<ChannelItemResult> GetItemsAsync(string folderId, CancellationToken token,
@@ -48,14 +50,18 @@ namespace MediaBrowser.Plugins.TuneIn
                 else if (snapshot.UsesSelectedTopics(entry.Category))
                 {
                     var topics = await SelectedTopicsAsync(snapshot, entry.Category, token, session).ConfigureAwait(false);
+                    var localizedTopics = await TopicLabelsAsync(snapshot, entry.Category, topics, token, session)
+                        .ConfigureAwait(false);
                     foreach (var id in snapshot.TopicIds(entry.Category))
                     {
                         var topic = topics[id];
-                        items.Add(Folder(snapshot, new NavigationEntry
+                        var folder = Folder(snapshot, new NavigationEntry
                         {
                             Category = entry.Category, SelectionId = id, Name = topic.Name, Request = topic.TopicRequest,
                             TopicBranchKey = TopicBranchKey(topic.TopicRequest)
-                        }));
+                        });
+                        if (localizedTopics.TryGetValue(id, out var label)) folder.Name = label;
+                        items.Add(folder);
                     }
                 }
                 else if (entry.Category == "music" || entry.Category == "language" || entry.Category == "location")
@@ -66,7 +72,10 @@ namespace MediaBrowser.Plugins.TuneIn
                         {
                             var selection = snapshot.Selections(entry.Category).First(s => s.Id == starting.SelectionId);
                             starting.Name = selection.Name ?? selection.Id;
-                            items.Add(Folder(snapshot, starting));
+                            var folder = Folder(snapshot, starting);
+                            folder.Name = await SelectedLabelAsync(snapshot, entry.Category, selection, token, session)
+                                .ConfigureAwait(false);
+                            items.Add(folder);
                         }
                     }
                     else
@@ -118,17 +127,43 @@ namespace MediaBrowser.Plugins.TuneIn
         private async Task<List<ChannelItemInfo>> BrowseAsync(ConfigurationSnapshot snapshot, NavigationEntry entry,
             CancellationToken token, TuneInCatalogueSession session)
         {
+            var canonical = await BrowsePageAsync(snapshot, entry, token, session, null).ConfigureAwait(false);
+            if (string.IsNullOrEmpty(libraryLanguage) || libraryLanguage == "en") return canonical;
+            var translated = await BrowsePageAsync(snapshot, entry, token, session, libraryLanguage).ConfigureAwait(false);
+            var labels = translated.GroupBy(item => directory.MembershipKey(snapshot, item.Id), StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.Ordinal);
+            foreach (var group in canonical.GroupBy(item => directory.MembershipKey(snapshot, item.Id), StringComparer.Ordinal))
+            {
+                var items = group.ToArray();
+                if (items.Length != 1 || !labels.TryGetValue(group.Key, out var matches)
+                    || matches.Length != 1 || matches[0].Type != items[0].Type) continue;
+                items[0].Name = matches[0].Name;
+            }
+            return canonical;
+        }
+
+        private async Task<List<ChannelItemInfo>> BrowsePageAsync(ConfigurationSnapshot snapshot, NavigationEntry entry,
+            CancellationToken token, TuneInCatalogueSession session, string locale)
+        {
             if (IsLanguageMusicHub(entry) && snapshot.LanguageUsesMusicGenres)
-                return snapshot.Selections("music").Select(selection =>
+            {
+                var selections = new List<ChannelItemInfo>();
+                foreach (var selection in snapshot.Selections("music"))
                 {
                     var selected = new DirectoryRequest();
                     selected.Parameters["id"] = selection.Id;
-                    return Folder(snapshot, new NavigationEntry
+                    var folder = Folder(snapshot, new NavigationEntry
                     {
                         Category = "language", SelectionId = entry.SelectionId, ContentCategory = "music",
                         MusicSelectionId = selection.Id, Request = selected, Name = selection.Name ?? selection.Id
                     });
-                }).ToList();
+                    if (locale != null)
+                        folder.Name = await SelectedLabelAsync(snapshot, "music", selection, token, session)
+                            .ConfigureAwait(false);
+                    selections.Add(folder);
+                }
+                return selections;
+            }
             if (entry.Category == "language" && entry.SelectionId != null)
             {
                 var languages = await directory.SelectAsync("language", null, false, token, session).ConfigureAwait(false);
@@ -143,6 +178,7 @@ namespace MediaBrowser.Plugins.TuneIn
                     throw new InvalidOperationException("The selected TuneIn topic changed. Return to the category root.");
             }
             var request = CatalogueRequest(snapshot, entry);
+            if (!string.IsNullOrEmpty(locale)) request.Parameters["locale"] = locale;
             var document = await directory.FetchAsync(snapshot, request, token, session).ConfigureAwait(false);
             var items = new List<ChannelItemInfo>();
             foreach (var row in ContentRows(document.Root.Element("body")))
@@ -259,7 +295,65 @@ namespace MediaBrowser.Plugins.TuneIn
             if (snapshot.Value.IncludeMusicSubgenres && entry.Category == "music"
                 && !entry.MusicSubgenre && IsMusicGenrePage(request))
                 AddRelatedGenres(snapshot, entry, request, document.Root.Element("body"), items, session);
-            return Deduplicate(snapshot, items);
+            return locale == null ? Deduplicate(snapshot, items) : items;
+        }
+
+        private async Task<string> SelectedLabelAsync(ConfigurationSnapshot snapshot, string category,
+            Configuration.CatalogSelection selection, CancellationToken token, TuneInCatalogueSession session)
+        {
+            var fallback = selection.Name ?? selection.Id;
+            if (string.IsNullOrEmpty(libraryLanguage) || libraryLanguage == "en"
+                || selection.AncestorIds == null || selection.AncestorIds.Count == 0) return fallback;
+            var parent = selection.AncestorIds[selection.AncestorIds.Count - 1];
+            var request = new DirectoryRequest();
+            if (category == "music" && parent == "music") request.Parameters["c"] = "music";
+            else if (category == "language" && parent == "lang") request.Parameters["c"] = "lang";
+            else if ((category == "music" || category == "location")
+                && ConfigurationSnapshot.ValidId(parent, category)) request.Parameters["id"] = parent;
+            else return fallback;
+            request.Parameters["locale"] = libraryLanguage;
+            var document = await directory.FetchAsync(snapshot, request, token, session).ConfigureAwait(false);
+            var labels = new List<string>();
+            foreach (var row in document.Root.Element("body").Descendants("outline")
+                .Where(row => TuneInDirectory.Attribute(row, "type") == "link"))
+            {
+                var link = DirectoryRequest.ParseLink(TuneInDirectory.Attribute(row, "URL"));
+                var id = link.Parameters.GetValueOrDefault(category == "language" ? "filter" : "id");
+                if (link.Method != "Browse.ashx" || id != selection.Id
+                    || category != "language" && link.Parameters.ContainsKey("filter")) continue;
+                var label = TuneInDirectory.Attribute(row, "text");
+                if (string.IsNullOrEmpty(label) || label.Length > 256)
+                    throw new InvalidDataException("TuneIn selection label is invalid.");
+                labels.Add(label);
+            }
+            return labels.Count == 1 ? labels[0] : fallback;
+        }
+
+        private async Task<Dictionary<string, string>> TopicLabelsAsync(ConfigurationSnapshot snapshot, string category,
+            Dictionary<string, SelectorItem> topics, CancellationToken token, TuneInCatalogueSession session)
+        {
+            var result = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (string.IsNullOrEmpty(libraryLanguage) || libraryLanguage == "en") return result;
+            var request = new DirectoryRequest();
+            request.Parameters["c"] = category;
+            request.Parameters["locale"] = libraryLanguage;
+            var document = await directory.FetchAsync(snapshot, request, token, session).ConfigureAwait(false);
+            var labels = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            foreach (var row in ContentRows(document.Root.Element("body"))
+                .Where(row => TuneInDirectory.Attribute(row, "type") == "link"))
+            {
+                var link = DirectoryRequest.ParseLink(TuneInDirectory.Attribute(row, "URL"));
+                var id = link.Parameters.GetValueOrDefault("id");
+                if (id == null || !topics.TryGetValue(id, out var topic) || link.Url != topic.TopicRequest.Url) continue;
+                var label = TuneInDirectory.Attribute(row, "text");
+                if (string.IsNullOrEmpty(label) || label.Length > 256)
+                    throw new InvalidDataException("TuneIn topic label is invalid.");
+                if (!labels.TryGetValue(id, out var matches)) labels[id] = matches = new List<string>();
+                matches.Add(label);
+            }
+            foreach (var entry in labels)
+                if (entry.Value.Count == 1) result[entry.Key] = entry.Value[0];
+            return result;
         }
 
         // TuneIn lists a genre's subgenres in its related group; ContentRows deliberately skips that group.
