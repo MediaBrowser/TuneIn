@@ -44,7 +44,7 @@ namespace MediaBrowser.Plugins.TuneIn
             this.serverHost = serverHost;
         }
 
-        public string DataVersion => "49";
+        public string DataVersion => "50";
         public ChannelFeatures Features => new ChannelFeatures { ShowRootFoldersAtTopLevel = false };
         public string Description => "Listen to online radio, find streaming music radio and streaming talk radio with TuneIn.";
         public bool IsEnabledFor(string userId) => true;
@@ -78,7 +78,7 @@ namespace MediaBrowser.Plugins.TuneIn
                 case ImageType.Backdrop:
                 case ImageType.Primary:
                     {
-                        var path = GetType().Namespace + ".Images." + type.ToString().ToLower() + ".png";
+                        var path = GetType().Namespace + ".Images.tunein-library.png";
 
                         return Task.FromResult(new DynamicImageResponse
                         {
